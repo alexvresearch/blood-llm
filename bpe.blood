@@ -298,6 +298,11 @@ priv fn compose_latin(base: u32, mark: u32) -> Option<u32> {
         if base == 105 { return .Some(236) }
         if base == 111 { return .Some(242) }
         if base == 117 { return .Some(249) }
+        if base == 65 { return .Some(192) }
+        if base == 69 { return .Some(200) }
+        if base == 73 { return .Some(204) }
+        if base == 79 { return .Some(210) }
+        if base == 85 { return .Some(217) }
     }
     if mark == 0x301 { // acute
         if base == 97 { return .Some(225) }
@@ -306,6 +311,12 @@ priv fn compose_latin(base: u32, mark: u32) -> Option<u32> {
         if base == 111 { return .Some(243) }
         if base == 117 { return .Some(250) }
         if base == 121 { return .Some(253) }
+        if base == 65 { return .Some(193) }
+        if base == 69 { return .Some(201) }
+        if base == 73 { return .Some(205) }
+        if base == 79 { return .Some(211) }
+        if base == 85 { return .Some(218) }
+        if base == 89 { return .Some(221) }
     }
     if mark == 0x302 { // circumflex
         if base == 97 { return .Some(226) }
@@ -313,11 +324,19 @@ priv fn compose_latin(base: u32, mark: u32) -> Option<u32> {
         if base == 105 { return .Some(238) }
         if base == 111 { return .Some(244) }
         if base == 117 { return .Some(251) }
+        if base == 65 { return .Some(194) }
+        if base == 69 { return .Some(202) }
+        if base == 73 { return .Some(206) }
+        if base == 79 { return .Some(212) }
+        if base == 85 { return .Some(219) }
     }
     if mark == 0x303 { // tilde
         if base == 97 { return .Some(227) }
         if base == 110 { return .Some(241) }
         if base == 111 { return .Some(245) }
+        if base == 65 { return .Some(195) }
+        if base == 78 { return .Some(209) }
+        if base == 79 { return .Some(213) }
     }
     if mark == 0x308 { // diaeresis
         if base == 97 { return .Some(228) }
@@ -326,6 +345,15 @@ priv fn compose_latin(base: u32, mark: u32) -> Option<u32> {
         if base == 111 { return .Some(246) }
         if base == 117 { return .Some(252) }
         if base == 121 { return .Some(255) }
+        if base == 65 { return .Some(196) }
+        if base == 69 { return .Some(203) }
+        if base == 73 { return .Some(207) }
+        if base == 79 { return .Some(214) }
+        if base == 85 { return .Some(220) }
+    }
+    if mark == 0x327 { // cedilla
+        if base == 99 { return .Some(231) }
+        if base == 67 { return .Some(199) }
     }
     .None
 }

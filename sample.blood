@@ -26,6 +26,47 @@ pub struct GenerateOptions {
     pub suppress: Vec<u64> = [],
     pub bad_words: Vec<Vec<u64>> = [],
     pub skip_prompt: bool = false,
+    pub stop_strings: Vec<str> = [],
+}
+
+/// Loads sampling controls from Hugging Face `generation_config.json`.
+pub fn GenerateOptions.from_generation_config(text: str) -> GenerateOptions fails { torch.Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadArgument { name: "generation_config" } }
+    let root = doc.root()
+    if !root.is_object() { fail torch.Error.BadArgument { name: "generation_config" } }
+    let opt = GenerateOptions {}
+    if root.get("eos_token_id") is .Some(n) {
+        if n.as_u64() is .Some(v) { opt.eos_id = .Some(v) }
+        else if n.as_i64() is .Some(v) && v >= 0 { opt.eos_id = .Some(v.to_u64()) }
+    }
+    if root.get("repetition_penalty") is .Some(n) {
+        if n.as_f64() is .Some(v) { opt.repetition_penalty = v }
+        else if n.as_u64() is .Some(v) { opt.repetition_penalty = v.to_f64() }
+    }
+    if root.get("no_repeat_ngram_size") is .Some(n) {
+        if n.as_u64() is .Some(v) { opt.no_repeat_ngram = v }
+        else if n.as_i64() is .Some(v) && v >= 0 { opt.no_repeat_ngram = v.to_u64() }
+    }
+    if root.get("min_new_tokens") is .Some(n) {
+        if n.as_u64() is .Some(v) { opt.min_new = v }
+        else if n.as_i64() is .Some(v) && v >= 0 { opt.min_new = v.to_u64() }
+    }
+    if root.get("suppress_tokens") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if item.as_u64() is .Some(v) { opt.suppress.push(v) }
+            else if item.as_i64() is .Some(v) && v >= 0 { opt.suppress.push(v.to_u64()) }
+        }
+    }
+    move opt
+}
+
+pub fn text_hits_stop(decoded: str, stops: [str]) -> bool {
+    for stop in stops {
+        if stop.len() == 0 { continue }
+        if decoded.contains(stop) { return true }
+    }
+    false
 }
 
 /// Bans tokens that would repeat an n-gram already present in `seq`. `n == 0` leaves logits unchanged.
@@ -271,6 +312,7 @@ pub fn apply_generate_penalties(logits: [f64], seen: [u64], opt: GenerateOptions
 pub fn generate_batch(
     mut g: torch.Graph, model: LlmModel, prompts: [Vec<u64>], max_new: u64,
     strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
+    tok: Option<BpeTokenizer> = .None,
 ) -> Vec<Vec<u64>> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if prompts.len() == 0 { fail torch.Error.BadArgument { name: "prompts" } }
     let width = prompts[0].len()
@@ -303,9 +345,9 @@ pub fn generate_batch(
             if done[b] { seqs[b].push(seqs[b][seqs[b].len() - 1]); continue }
             let raw: Vec<f64> = [all[(b * clen + clen - 1) * v + j].to_f64() for j in 0..v]
             let last = apply_generate_penalties(raw, seqs[b], opt)
-            let tok = sample(last, strategy, mut r)
-            seqs[b].push(tok)
-            if stopped(seqs[b], prompts[b].len(), opt, step + 1) { done[b] = true }
+            let next_id = sample(last, strategy, mut r)
+            seqs[b].push(next_id)
+            if stopped(seqs[b], prompts[b].len(), opt, step + 1, tok) { done[b] = true }
         }
     }
     g.grad_enabled = saved
@@ -318,12 +360,16 @@ pub fn generate_batch(
     move seqs
 }
 
-pub fn stopped(seq: [u64], prompt_len: u64, opt: GenerateOptions, produced: u64) -> bool {
+pub fn stopped(seq: [u64], prompt_len: u64, opt: GenerateOptions, produced: u64, tok: Option<BpeTokenizer> = .None) -> bool {
     if produced < opt.min_new { return false }
     if opt.eos_id is .Some(eos) {
         if seq.len() > prompt_len && seq[seq.len() - 1] == eos { return true }
     }
     if seq.len() > prompt_len && sequence_ends_with(seq, opt.stop) { return true }
+    if tok is .Some(t) && seq.len() > prompt_len {
+        let piece = t.decode(seq[prompt_len..seq.len()], true)
+        if text_hits_stop(piece, opt.stop_strings) { return true }
+    }
     false
 }
 
@@ -338,6 +384,7 @@ pub fn generate(
 pub fn generate_with(
     mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
     strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
+    tok: Option<BpeTokenizer> = .None,
 ) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
     let seq = prompt.to_vec()
@@ -356,7 +403,7 @@ pub fn generate_with(
         let last = apply_generate_penalties(last_logits(all, clen, v), seq, opt)
         seq.push(sample(last, strategy, mut r))
         g.clear()
-        if stopped(seq, prompt.len(), opt, step + 1) { break }
+        if stopped(seq, prompt.len(), opt, step + 1, tok) { break }
     }
     g.grad_enabled = saved
     g.training = saved_train

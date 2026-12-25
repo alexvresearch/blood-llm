@@ -991,3 +991,63 @@ test "GPT-2 dropout, suppress tokens, batched generate and padded training" {
         assert dir_eos == 257
     }
 }
+
+test "Llama dropout, uppercase NFC, GPT-2 beams, keep-best training and stop strings" {
+    let tok = BpeTokenizer.from_merges([])?
+    tok.nfc = true
+    let decomposed: Vec<u8> = [69, 204, 129]
+    let composed: Vec<u8> = [195, 137]
+    assert tok.encode(std.text.from_utf8_lossy(decomposed.view_of())) == tok.encode(std.text.from_utf8_lossy(composed.view_of()))
+    let opt = GenerateOptions.from_generation_config("{\"eos_token_id\":3,\"repetition_penalty\":1.2,\"no_repeat_ngram_size\":2,\"min_new_tokens\":1,\"suppress_tokens\":[4,5]}")?
+    assert opt.eos_id is .Some(v) && v == 3
+    assert opt.repetition_penalty == 1.2 && opt.no_repeat_ngram == 2 && opt.min_new == 1
+    assert opt.suppress.len() == 2
+    provide { blas.Ref } {
+        let cfg = LlmConfig.load_json("{\"vocab_size\":16,\"d_model\":8,\"n_heads\":2,\"n_kv_heads\":1,\"n_layers\":1,\"hidden_dim\":16,\"max_seq\":8,\"dropout\":0.5,\"attention_dropout\":0.5}")?
+        assert cfg.dropout == 0.5 && cfg.attention_dropout == 0.5
+        let g = torch.Graph.new(17)
+        let model = LlmModel.new(mut g, cfg)?
+        g.training = false
+        let a = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        let b = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        for i in 0..a.len() { assert (a[i] - b[i]).abs() < 1e-6f32 }
+        g.training = true
+        let changed = false
+        let t0 = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        for _ in 0..6 {
+            let t1 = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+            for i in 0..t0.len() { if (t0[i] - t1[i]).abs() > 1e-6f32 { changed = true } }
+        }
+        assert changed == true
+
+        let g2 = torch.Graph.new(19)
+        let plain = LlmModel.new(mut g2, LlmConfig { vocab_size: 8, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 })?
+        let before = eval_loss(mut g2, plain, [0, 1, 2, 3, 4, 5], 4)?
+        let kept = train_keep_best(mut g2, plain, [0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5], 4, TrainConfig { steps: 8, lr: 0.05, clip: 1.0 })?
+        assert kept.0.len() == 8
+        let after = eval_loss(mut g2, plain, [0, 1, 2, 3, 4, 5], 4)?
+        assert after <= before + 1e-6
+        assert after == kept.1
+
+        let gg = torch.Graph.new(21)
+        let gpt_cfg = Gpt2Config { vocab_size: 8, d_model: 8, n_heads: 2, n_layers: 1, max_seq: 8, hidden_dim: 16 }
+        let gpt = Gpt2Model.new(mut gg, gpt_cfg)?
+        let beams = beam_search_gpt2(mut gg, gpt, [0, 1], 2, 2, 0.0, GenerateOptions { logit_bias: [(6, 40.0)] })?
+        assert beams.len() > 0
+        assert beams[0].0[beams[0].0.len() - 1] == 6
+        let gpt_before = eval_gpt2_loss(mut gg, gpt, [0, 1, 2, 3, 4, 5], 4)?
+        let gpt_kept = train_gpt2_keep_best(mut gg, gpt, [0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5], 4, TrainConfig { steps: 6, lr: 0.05, clip: 1.0 })?
+        assert gpt_kept.0.len() == 6
+        let gpt_after = eval_gpt2_loss(mut gg, gpt, [0, 1, 2, 3, 4, 5], 4)?
+        assert gpt_after <= gpt_before + 1e-6
+        assert gpt_after == gpt_kept.1
+
+        let words = BpeTokenizer.from_merges([])?
+        let gs = torch.Graph.new(29)
+        let talk = LlmModel.new(mut gs, LlmConfig { vocab_size: 256, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 })?
+        let prompt_ids = words.encode("b")
+        let stopped_gen = generate_with(mut gs, talk, prompt_ids.clone(), 4, .Greedy, GenerateOptions { logit_bias: [(97, 40.0)], stop_strings: ["aa"], min_new: 1 }, .Some(words.clone()))?
+        assert stopped_gen.len() == prompt_ids.len() + 2
+        assert words.decode(stopped_gen[prompt_ids.len()..stopped_gen.len()]) == "aa"
+    }
+}

@@ -139,7 +139,7 @@ priv fn causal_mask_cached(mut g: torch.Graph, cache: KvCache, q_len: u64, old_l
 /// Runs GQA for `x` of shape `[batch, seq, d_model]` using and updating `cache` at `layer_idx`.
 pub fn GroupedQueryAttention.forward_cached(
     a: GroupedQueryAttention, mut g: torch.Graph, x: torch.Tensor, rope: RopeTable,
-    mut cache: KvCache, layer_idx: u64,
+    mut cache: KvCache, layer_idx: u64, attn_dropout: f64 = 0.0,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let dims = g.shape(x)?.to_vec()
     if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
@@ -180,7 +180,8 @@ pub fn GroupedQueryAttention.forward_cached(
     let scores = g.mul_scalar(g.matmul(q, kt)?, scale)?
     let mask = causal_mask_cached(mut g, cache, seq, old_len, total_len)?
     let masked = g.add(scores, mask)?
-    let probs = g.softmax(masked, -1)?
+    let soft = g.softmax(masked, -1)?
+    let probs = g.dropout(soft, attn_dropout)?
     let ctx = g.matmul(probs, v_full)?
     let merged = g.transpose(ctx, 1, 2)?
     let flat = g.reshape(merged, [batch.to_i64(), seq.to_i64(), (a.n_heads * hd).to_i64()])?
@@ -210,10 +211,12 @@ pub fn LlmModel.forward_cached(
     let x = m.embed.forward(mut g, tokens, [batch, seq])?
     for i in 0..m.blocks.len() {
         let h = g.rms_norm(x, 1, .Some(m.blocks[i].norm1), m.blocks[i].eps)?
-        let a = m.blocks[i].attn.forward_cached(mut g, h, m.rope, mut cache, i)?
+        let mixed = m.blocks[i].attn.forward_cached(mut g, h, m.rope, mut cache, i, m.cfg.attention_dropout)?
+        let a = g.dropout(mixed, m.cfg.dropout)?
         let y = g.add(x, a)?
         let h2 = g.rms_norm(y, 1, .Some(m.blocks[i].norm2), m.blocks[i].eps)?
-        let f = m.blocks[i].ffn.forward(mut g, h2)?
+        let ff = m.blocks[i].ffn.forward(mut g, h2)?
+        let f = g.dropout(ff, m.cfg.dropout)?
         x = g.add(y, f)?
     }
     let h = g.rms_norm(x, 1, .Some(m.final_norm), m.cfg.eps)?
@@ -231,6 +234,7 @@ pub fn generate_cached(
 pub fn generate_cached_with(
     mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
     strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
+    tokz: Option<BpeTokenizer> = .None,
 ) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
     let window = if opt.window == 0 { model.cfg.max_seq } else { opt.window }
@@ -267,8 +271,7 @@ pub fn generate_cached_with(
     if max_new > 0 {
         let next = sample(last, strategy, mut r)
         seq.push(next)
-        let stop_now = (opt.eos_id is .Some(eos) && next == eos && opt.min_new <= 1) || (sequence_ends_with(seq, opt.stop) && opt.min_new <= 1)
-        if !stop_now {
+        if !stopped(seq, prompt.len(), opt, 1, tokz) {
             for step in 1..max_new {
                 if window >= model.cfg.max_seq && cache.len() >= model.cfg.max_seq { break }
                 let cur = [seq[seq.len() - 1]]
@@ -277,10 +280,9 @@ pub fn generate_cached_with(
                 let raw_row: Vec<f64> = [vals[j].to_f64() for j in 0..v]
                 let row = apply_generate_penalties(raw_row, seq, opt)
                 g.clear()
-                let tok = sample(row, strategy, mut r)
-                seq.push(tok)
-                if opt.eos_id is .Some(eos) && tok == eos && step + 1 >= opt.min_new { break }
-                if sequence_ends_with(seq, opt.stop) && step + 1 >= opt.min_new { break }
+                let next_id = sample(row, strategy, mut r)
+                seq.push(next_id)
+                if stopped(seq, prompt.len(), opt, step + 1, tokz) { break }
             }
         }
     }

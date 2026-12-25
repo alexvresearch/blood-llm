@@ -120,6 +120,35 @@ pub fn eval_perplexity(
     eval_loss(mut g, model, ids, seq, stride)?.exp()
 }
 
+/// Trains, keeps the weights with the lowest eval loss, and restores them at the end.
+pub fn train_keep_best(
+    mut g: torch.Graph, model: LlmModel, ids: [u64], eval_ids: [u64], seq: u64, cfg: TrainConfig = TrainConfig {},
+) -> (Vec<f64>, f64) needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let one = TrainConfig {
+        steps: 1, lr: cfg.lr, clip: cfg.clip, warmup: cfg.warmup, min_lr: cfg.min_lr,
+        weight_decay: cfg.weight_decay, accum: cfg.accum, stride: cfg.stride, batch: cfg.batch,
+        label_smoothing: cfg.label_smoothing,
+    }
+    let losses: Vec<f64> = []
+    let best = snapshot_weights(g)?
+    let best_eval = eval_loss(mut g, model, eval_ids, seq, cfg.stride)?
+    for step in 0..cfg.steps {
+        let stepped = train_steps(mut g, model, ids, seq, TrainConfig {
+            steps: 1, lr: warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr),
+            clip: one.clip, warmup: 0, min_lr: one.min_lr, weight_decay: one.weight_decay,
+            accum: one.accum, stride: one.stride, batch: one.batch, label_smoothing: one.label_smoothing,
+        })?
+        losses.push(stepped[0])
+        let now = eval_loss(mut g, model, eval_ids, seq, cfg.stride)?
+        if now < best_eval {
+            best_eval = now
+            best = snapshot_weights(g)?
+        }
+    }
+    let _ = restore_weights(mut g, best)?
+    (move losses, best_eval)
+}
+
 /// Pads each row to `seq` with `pad_id` and trains with a keep-mask so pad positions do not contribute to the loss.
 pub fn train_padded_rows(
     mut g: torch.Graph, model: LlmModel, rows: [Vec<u64>], seq: u64, pad_id: u64, cfg: TrainConfig = TrainConfig {},

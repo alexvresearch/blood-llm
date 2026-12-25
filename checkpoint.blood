@@ -11,7 +11,7 @@ priv fn quoted(s: str) -> str { "\"${json_escape(s)}\"" }
 /// Serialises `LlmConfig` as a small JSON object.
 pub fn LlmConfig.save_json(cfg: LlmConfig) -> str {
     let layout = if cfg.rope_layout is .Half { "half" } else { "interleaved" }
-    "{\"vocab_size\":${cfg.vocab_size},\"d_model\":${cfg.d_model},\"n_heads\":${cfg.n_heads},\"n_kv_heads\":${cfg.n_kv_heads},\"n_layers\":${cfg.n_layers},\"hidden_dim\":${cfg.hidden_dim},\"max_seq\":${cfg.max_seq},\"eps\":${cfg.eps},\"rope_base\":${cfg.rope_base},\"rope_scale\":${cfg.rope_scale},\"rope_ntk\":${cfg.rope_ntk},\"rope_layout\":\"$layout\",\"tie_weights\":${cfg.tie_weights}}"
+    "{\"vocab_size\":${cfg.vocab_size},\"d_model\":${cfg.d_model},\"n_heads\":${cfg.n_heads},\"n_kv_heads\":${cfg.n_kv_heads},\"n_layers\":${cfg.n_layers},\"hidden_dim\":${cfg.hidden_dim},\"max_seq\":${cfg.max_seq},\"eps\":${cfg.eps},\"rope_base\":${cfg.rope_base},\"rope_scale\":${cfg.rope_scale},\"rope_ntk\":${cfg.rope_ntk},\"rope_layout\":\"$layout\",\"tie_weights\":${cfg.tie_weights},\"dropout\":${cfg.dropout},\"attention_dropout\":${cfg.attention_dropout}}"
 }
 
 priv fn json_u64_field(obj: std.json.DocNode, key: str) -> u64 fails { torch.Error } {
@@ -68,6 +68,8 @@ pub fn LlmConfig.load_json(text: str) -> LlmConfig fails { torch.Error } {
         rope_ntk: json_f64_field(root, "rope_ntk", 1.0),
         rope_layout: layout,
         tie_weights: tie,
+        dropout: json_f64_field(root, "dropout", json_f64_field(root, "hidden_dropout", json_f64_field(root, "resid_pdrop", 0.0))),
+        attention_dropout: json_f64_field(root, "attention_dropout", json_f64_field(root, "attn_pdrop", 0.0)),
     }.validate()?
 }
 

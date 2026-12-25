@@ -373,6 +373,7 @@ pub fn generate_gpt2(
 pub fn generate_gpt2_with(
     mut g: torch.Graph, model: Gpt2Model, prompt: [u64], max_new: u64,
     strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
+    tokz: Option<BpeTokenizer> = .None,
 ) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
     if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
@@ -392,7 +393,7 @@ pub fn generate_gpt2_with(
     if max_new > 0 {
         let next = sample(last, strategy, mut r)
         seq.push(next)
-        if !((opt.eos_id is .Some(eos) && next == eos && opt.min_new <= 1) || (sequence_ends_with(seq, opt.stop) && opt.min_new <= 1)) {
+        if !stopped(seq, prompt.len(), opt, 1, tokz) {
             for step in 1..max_new {
                 let cur = [seq[seq.len() - 1]]
                 let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache)?
@@ -400,10 +401,9 @@ pub fn generate_gpt2_with(
                 let raw_row: Vec<f64> = [vals[j].to_f64() for j in 0..v]
                 let row = apply_generate_penalties(raw_row, seq, opt)
                 g.clear()
-                let tok = sample(row, strategy, mut r)
-                seq.push(tok)
-                if opt.eos_id is .Some(eos) && tok == eos && step + 1 >= opt.min_new { break }
-                if sequence_ends_with(seq, opt.stop) && step + 1 >= opt.min_new { break }
+                let next_id = sample(row, strategy, mut r)
+                seq.push(next_id)
+                if stopped(seq, prompt.len(), opt, step + 1, tokz) { break }
             }
         }
     }
@@ -417,6 +417,7 @@ pub fn generate_gpt2_with(
 pub fn generate_gpt2_batch(
     mut g: torch.Graph, model: Gpt2Model, prompts: [Vec<u64>], max_new: u64,
     strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
+    tokz: Option<BpeTokenizer> = .None,
 ) -> Vec<Vec<u64>> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if prompts.len() == 0 { fail torch.Error.BadArgument { name: "prompts" } }
     let width = prompts[0].len()
@@ -444,7 +445,7 @@ pub fn generate_gpt2_batch(
             let last = apply_generate_penalties(raw, seqs[b], opt)
             let tok = sample(last, strategy, mut r)
             seqs[b].push(tok)
-            if stopped(seqs[b], prompts[b].len(), opt, 1) { done[b] = true }
+            if stopped(seqs[b], prompts[b].len(), opt, 1, tokz) { done[b] = true }
         }
         for step in 1..max_new {
             let live = false
@@ -461,7 +462,7 @@ pub fn generate_gpt2_batch(
                 let row = apply_generate_penalties(raw, seqs[b], opt)
                 let tok = sample(row, strategy, mut r)
                 seqs[b].push(tok)
-                if stopped(seqs[b], prompts[b].len(), opt, step + 1) { done[b] = true }
+                if stopped(seqs[b], prompts[b].len(), opt, step + 1, tokz) { done[b] = true }
             }
         }
     }
@@ -473,6 +474,76 @@ pub fn generate_gpt2_batch(
         return move news
     }
     move seqs
+}
+
+/// Beam search on the GPT-2 decoder, using the same generate penalties as `generate_gpt2_with`.
+pub fn beam_search_gpt2(
+    mut g: torch.Graph, model: Gpt2Model, prompt: [u64], max_new: u64,
+    num_beams: u64 = 4, length_penalty: f64 = 0.0, opt: GenerateOptions = GenerateOptions {},
+) -> Vec<(Vec<u64>, f64)> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if num_beams == 0 { fail torch.Error.BadArgument { name: "num_beams" } }
+    if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
+    if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
+    let saved = g.grad_enabled
+    let saved_train = g.training
+    g.grad_enabled = false
+    g.training = false
+    let beams: Vec<(Vec<u64>, f64)> = [(prompt.to_vec(), 0.0)]
+    let finished: Vec<(Vec<u64>, f64)> = []
+    let v = model.cfg.vocab_size
+    let prompt_len = prompt.len()
+    let eos_id = opt.eos_id
+    for _ in 0..max_new {
+        let cands: Vec<(Vec<u64>, f64)> = []
+        for b in beams {
+            if eos_id is .Some(eos) && b.0.len() > prompt_len && b.0[b.0.len() - 1] == eos {
+                finished.push(b.clone())
+                continue
+            }
+            let clen = b.0.len()
+            let logits = model.forward(mut g, b.0, 1, clen)?
+            let all = g.values(logits)?
+            let raw: Vec<f64> = [all[(clen - 1) * v + j].to_f64() for j in 0..v]
+            let last = apply_generate_penalties(raw, b.0, opt)
+            let lp = log_softmax(last)
+            g.clear()
+            let ord = [j for j in 0..v]
+            std.slice.sort_by(mut ord) { a, c => if lp[c] < lp[a] { .Less } else if lp[c] > lp[a] { .Greater } else { a.cmp(c) } }
+            let take = std.num.min(num_beams, v)
+            for k in 0..take {
+                let tok = ord[k]
+                let seq = b.0.clone()
+                seq.push(tok)
+                cands.push((move seq, b.1 + lp[tok]))
+            }
+        }
+        if cands.len() == 0 { break }
+        std.slice.sort_by(mut cands) { a, c =>
+            let sa = beam_score(a.1, a.0.len() - prompt_len, length_penalty)
+            let sc = beam_score(c.1, c.0.len() - prompt_len, length_penalty)
+            if sc < sa { .Less } else if sc > sa { .Greater } else { .Equal }
+        }
+        beams = []
+        let keep = std.num.min(num_beams, cands.len())
+        for i in 0..keep { beams.push(cands[i].clone()) }
+        let live: Vec<(Vec<u64>, f64)> = []
+        for b in beams {
+            if eos_id is .Some(eos) && b.0[b.0.len() - 1] == eos { finished.push(b.clone()) }
+            else { live.push(b.clone()) }
+        }
+        beams = move live
+        if beams.len() == 0 { break }
+    }
+    for b in beams { finished.push(b.clone()) }
+    std.slice.sort_by(mut finished) { a, c =>
+        let sa = beam_score(a.1, a.0.len() - prompt_len, length_penalty)
+        let sc = beam_score(c.1, c.0.len() - prompt_len, length_penalty)
+        if sc < sa { .Less } else if sc > sa { .Greater } else { .Equal }
+    }
+    if finished.len() > num_beams { finished = finished[0..num_beams].to_vec() }
+    g.grad_enabled = saved
+    g.training = saved_train
+    move finished
 }
 
 /// Next-token training loop for the GPT-2 decoder.
@@ -532,6 +603,30 @@ pub fn eval_gpt2_perplexity(
     mut g: torch.Graph, model: Gpt2Model, ids: [u64], seq: u64, stride: u64 = 1,
 ) -> f64 needs { blas.Blas } fails { torch.Error, blas.Error } {
     eval_gpt2_loss(mut g, model, ids, seq, stride)?.exp()
+}
+
+/// GPT-2 training that restores the weights with the lowest eval loss.
+pub fn train_gpt2_keep_best(
+    mut g: torch.Graph, model: Gpt2Model, ids: [u64], eval_ids: [u64], seq: u64, cfg: TrainConfig = TrainConfig {},
+) -> (Vec<f64>, f64) needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let losses: Vec<f64> = []
+    let best = snapshot_weights(g)?
+    let best_eval = eval_gpt2_loss(mut g, model, eval_ids, seq, cfg.stride)?
+    for step in 0..cfg.steps {
+        let stepped = train_gpt2_steps(mut g, model, ids, seq, TrainConfig {
+            steps: 1, lr: warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr),
+            clip: cfg.clip, warmup: 0, min_lr: cfg.min_lr, weight_decay: cfg.weight_decay,
+            accum: cfg.accum, stride: cfg.stride, batch: cfg.batch, label_smoothing: cfg.label_smoothing,
+        })?
+        losses.push(stepped[0])
+        let now = eval_gpt2_loss(mut g, model, eval_ids, seq, cfg.stride)?
+        if now < best_eval {
+            best_eval = now
+            best = snapshot_weights(g)?
+        }
+    }
+    let _ = restore_weights(mut g, best)?
+    (move losses, best_eval)
 }
 
 /// Pads GPT-2 rows and trains with a keep-mask so pad positions do not contribute to the loss.

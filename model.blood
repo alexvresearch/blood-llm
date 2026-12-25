@@ -17,6 +17,8 @@ pub struct LlmConfig {
     pub rope_ntk: f64 = 1.0,
     pub rope_layout: RopeLayout = .Interleaved,
     pub tie_weights: bool = false,
+    pub dropout: f64 = 0.0,
+    pub attention_dropout: f64 = 0.0,
 }
 
 pub fn LlmConfig.head_dim(cfg: LlmConfig) -> u64 fails { torch.Error } {
@@ -33,6 +35,8 @@ pub fn LlmConfig.validate(cfg: LlmConfig) -> LlmConfig fails { torch.Error } {
     if cfg.n_kv_heads == 0 || cfg.n_heads % cfg.n_kv_heads != 0 { fail torch.Error.BadArgument { name: "n_kv_heads" } }
     let _ = cfg.head_dim()?
     if cfg.eps <= 0.0 { fail torch.Error.BadArgument { name: "eps" } }
+    if cfg.dropout < 0.0 || cfg.dropout > 1.0 { fail torch.Error.BadArgument { name: "dropout" } }
+    if cfg.attention_dropout < 0.0 || cfg.attention_dropout > 1.0 { fail torch.Error.BadArgument { name: "attention_dropout" } }
     cfg
 }
 
@@ -83,6 +87,7 @@ pub fn attention_mask_from_pad(tokens: [u64], pad_id: u64) -> Vec<u64> {
 pub fn GroupedQueryAttention.forward(
     a: GroupedQueryAttention, mut g: torch.Graph, x: torch.Tensor, rope: RopeTable,
     mask: Option<torch.Tensor> = .None,
+    attn_dropout: f64 = 0.0,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let dims = g.shape(x)?.to_vec()
     if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
@@ -107,7 +112,8 @@ pub fn GroupedQueryAttention.forward(
     let scores = g.mul_scalar(g.matmul(q, kt)?, scale)?
     let attn_mask = if mask is .Some(m) { m } else { g.causal_mask(seq)? }
     let masked = g.add(scores, attn_mask)?
-    let probs = g.softmax(masked, -1)?
+    let soft = g.softmax(masked, -1)?
+    let probs = g.dropout(soft, attn_dropout)?
     let ctx = g.matmul(probs, v)?
     let merged = g.transpose(ctx, 1, 2)?
     let flat = g.reshape(merged, [batch.to_i64(), seq.to_i64(), (a.n_heads * hd).to_i64()])?
@@ -138,6 +144,8 @@ pub struct DecoderBlock {
     pub norm2: torch.Tensor,
     pub ffn: SwiGLU,
     pub eps: f64,
+    pub dropout: f64 = 0.0,
+    pub attention_dropout: f64 = 0.0,
 }
 pub fn DecoderBlock.new(mut g: torch.Graph, name: str, cfg: LlmConfig) -> DecoderBlock fails { torch.Error } {
     let cfg = cfg.validate()?
@@ -145,14 +153,16 @@ pub fn DecoderBlock.new(mut g: torch.Graph, name: str, cfg: LlmConfig) -> Decode
     let attn = GroupedQueryAttention.new(mut g, "$name.attn", cfg)?
     let norm2 = g.parameter("$name.norm2", [1.0f32 for _ in 0..cfg.d_model], [cfg.d_model])?
     let ffn = SwiGLU.new(mut g, "$name.ffn", cfg.d_model, cfg.hidden_dim)?
-    DecoderBlock { norm1, attn: move attn, norm2, ffn: move ffn, eps: cfg.eps }
+    DecoderBlock { norm1, attn: move attn, norm2, ffn: move ffn, eps: cfg.eps, dropout: cfg.dropout, attention_dropout: cfg.attention_dropout }
 }
 pub fn DecoderBlock.forward(b: DecoderBlock, mut g: torch.Graph, x: torch.Tensor, rope: RopeTable, mask: Option<torch.Tensor> = .None) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let h = g.rms_norm(x, 1, .Some(b.norm1), b.eps)?
-    let a = b.attn.forward(mut g, h, rope, mask)?
+    let mixed = b.attn.forward(mut g, h, rope, mask, b.attention_dropout)?
+    let a = g.dropout(mixed, b.dropout)?
     let y = g.add(x, a)?
     let h2 = g.rms_norm(y, 1, .Some(b.norm2), b.eps)?
-    let f = b.ffn.forward(mut g, h2)?
+    let ff = b.ffn.forward(mut g, h2)?
+    let f = g.dropout(ff, b.dropout)?
     g.add(y, f)?
 }
 
