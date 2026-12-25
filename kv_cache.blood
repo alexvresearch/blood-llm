@@ -33,6 +33,10 @@ pub fn KvCache.len(c: KvCache) -> u64 {
     if c.layers.len() == 0 { 0 } else { c.layers[0].seq_len }
 }
 
+pub fn KvCache.capacity_elems(c: KvCache) -> u64 {
+    c.batch * c.n_kv_heads * c.max_seq * c.head_dim * 2 * c.layers.len()
+}
+
 pub fn KvCache.clear(mut c: KvCache) {
     for i in 0..c.layers.len() {
         c.layers[i].k = []
@@ -73,12 +77,16 @@ pub fn GroupedQueryAttention.forward_cached(
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let dims = g.shape(x)?.to_vec()
     if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
+    if layer_idx >= cache.layers.len() { fail torch.Error.BadArgument { name: "layer_idx" } }
     let batch = dims[0]
     let seq = dims[1]
     let hd = a.head_dim
     let old_len = cache.layers[layer_idx].seq_len
     let total_len = old_len + seq
     if batch != cache.batch || total_len > cache.max_seq {
+        fail torch.Error.BadArgument { name: "cache" }
+    }
+    if a.n_kv_heads != cache.n_kv_heads || hd != cache.head_dim {
         fail torch.Error.BadArgument { name: "cache" }
     }
     let q = g.reshape(a.wq.forward(mut g, x)?, [batch.to_i64(), seq.to_i64(), a.n_heads.to_i64(), hd.to_i64()])?
@@ -90,8 +98,8 @@ pub fn GroupedQueryAttention.forward_cached(
     q = apply_rope(mut g, rope, q, old_len)?
     k = apply_rope(mut g, rope, k, old_len)?
     let bh = batch * a.n_kv_heads
-    let k_new = g.values(k)?
-    let v_new = g.values(v)?
+    let k_new = g.values(k)?.to_vec()
+    let v_new = g.values(v)?.to_vec()
     let k_cat = concat_seq(cache.layers[layer_idx].k, k_new, bh, old_len, seq, hd)
     let v_cat = concat_seq(cache.layers[layer_idx].v, v_new, bh, old_len, seq, hd)
     let k_full = g.tensor(k_cat.clone(), [batch, a.n_kv_heads, total_len, hd])?
@@ -120,7 +128,8 @@ pub fn GroupedQueryAttention.forward_cached(
 pub fn LlmModel.forward_cached(
     m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, mut cache: KvCache,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
-    if cache.len() + seq > m.cfg.max_seq { fail torch.Error.BadArgument { name: "seq" } }
+    if seq == 0 || cache.len() + seq > m.cfg.max_seq { fail torch.Error.BadArgument { name: "seq" } }
+    if tokens.len() != batch * seq { fail torch.Error.BadArgument { name: "tokens" } }
     let x = m.embed.forward(mut g, tokens, [batch, seq])?
     for i in 0..m.blocks.len() {
         let h = g.rms_norm(x, 1, .Some(m.blocks[i].norm1), m.blocks[i].eps)?
@@ -137,12 +146,19 @@ pub fn LlmModel.forward_cached(
 /// Prefills `prompt` into a fresh KV cache and generates `max_new` tokens one step at a time.
 pub fn generate_cached(
     mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
-    strategy: Sampling, seed: u64 = 0,
+    strategy: Sampling, seed: u64 = 0, repetition_penalty: f64 = 1.0, eos_id: Option<u64> = .None,
+) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    generate_cached_with(mut g, model, prompt, max_new, strategy, GenerateOptions { seed, repetition_penalty, eos_id })?
+}
+
+pub fn generate_cached_with(
+    mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
+    strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
 ) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
     if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
     let seq = prompt.to_vec()
-    let r = std.rand.seeded(seed)
+    let r = std.rand.seeded(opt.seed)
     let saved = g.grad_enabled
     g.grad_enabled = false
     let cache = KvCache.new(model.cfg, 1)
@@ -150,18 +166,122 @@ pub fn generate_cached(
     let plen = seq.len()
     let logits = model.forward_cached(mut g, seq, 1, plen, mut cache)?
     let all = g.values(logits)?
-    let last: Vec<f64> = [all[(plen - 1) * v + j].to_f64() for j in 0..v]
+    let raw_last: Vec<f64> = [all[(plen - 1) * v + j].to_f64() for j in 0..v]
+    let last = apply_repetition_penalty(raw_last, seq, opt.repetition_penalty)
+    g.clear()
     if max_new > 0 {
         let next = sample(last, strategy, mut r)
         seq.push(next)
-        for _ in 1..max_new {
-            let cur = [seq[seq.len() - 1]]
-            let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache)?
-            let vals = g.values(step_logits)?
-            let row: Vec<f64> = [vals[j].to_f64() for j in 0..v]
-            seq.push(sample(row, strategy, mut r))
+        if !(opt.eos_id is .Some(eos) && next == eos && opt.min_new <= 1) {
+            for step in 1..max_new {
+                if cache.len() >= model.cfg.max_seq { break }
+                let cur = [seq[seq.len() - 1]]
+                let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache)?
+                let vals = g.values(step_logits)?
+                let raw_row: Vec<f64> = [vals[j].to_f64() for j in 0..v]
+                let row = apply_repetition_penalty(raw_row, seq, opt.repetition_penalty)
+                g.clear()
+                let tok = sample(row, strategy, mut r)
+                seq.push(tok)
+                if opt.eos_id is .Some(eos) && tok == eos && step + 1 >= opt.min_new { break }
+            }
         }
     }
     g.grad_enabled = saved
     move seq
+}
+
+/// Beam search that keeps a KV cache per live beam so each step only scores the newest token.
+pub fn beam_search_cached(
+    mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
+    num_beams: u64 = 4, length_penalty: f64 = 0.0, eos_id: Option<u64> = .None,
+) -> Vec<(Vec<u64>, f64)> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if num_beams == 0 { fail torch.Error.BadArgument { name: "num_beams" } }
+    if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
+    if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
+    if max_new == 0 { return [(prompt.to_vec(), 0.0)] }
+    let saved = g.grad_enabled
+    g.grad_enabled = false
+    let v = model.cfg.vocab_size
+    let prompt_len = prompt.len()
+    let caches: Vec<KvCache> = []
+    let beams: Vec<(Vec<u64>, f64)> = []
+    let seed_cache = KvCache.new(model.cfg, 1)
+    let logits = model.forward_cached(mut g, prompt, 1, prompt_len, mut seed_cache)?
+    let all = g.values(logits)?
+    let lp = {
+        let last: Vec<f64> = [all[(prompt_len - 1) * v + j].to_f64() for j in 0..v]
+        let m = last[0]
+        for x in last { m = std.f64.max(m, x) }
+        let sum: f64 = 0.0
+        for x in last { sum += (x - m).exp() }
+        let lse = m + sum.ln()
+        [x - lse for x in last]
+    }
+    g.clear()
+    let ord = [j for j in 0..v]
+    std.slice.sort_by(mut ord) { a, c => if lp[c] < lp[a] { .Less } else if lp[c] > lp[a] { .Greater } else { a.cmp(c) } }
+    let take = std.num.min(num_beams, v)
+    for k in 0..take {
+        let tok = ord[k]
+        let seq = prompt.to_vec()
+        seq.push(tok)
+        beams.push((move seq, lp[tok]))
+        caches.push(seed_cache.clone())
+    }
+    let finished: Vec<(Vec<u64>, f64)> = []
+    for _ in 1..max_new {
+        let cands: Vec<(Vec<u64>, f64, KvCache)> = []
+        for i in 0..beams.len() {
+            let b = beams[i].clone()
+            if eos_id is .Some(eos) && b.0[b.0.len() - 1] == eos {
+                finished.push(b.clone())
+                continue
+            }
+            let cache = caches[i].clone()
+            if cache.len() >= model.cfg.max_seq { continue }
+            let cur = [b.0[b.0.len() - 1]]
+            let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache)?
+            let vals = g.values(step_logits)?
+            let last: Vec<f64> = [vals[j].to_f64() for j in 0..v]
+            let m = last[0]
+            for x in last { m = std.f64.max(m, x) }
+            let sum: f64 = 0.0
+            for x in last { sum += (x - m).exp() }
+            let lse = m + sum.ln()
+            let step_lp: Vec<f64> = [x - lse for x in last]
+            g.clear()
+            let order = [j for j in 0..v]
+            std.slice.sort_by(mut order) { a, c => if step_lp[c] < step_lp[a] { .Less } else if step_lp[c] > step_lp[a] { .Greater } else { a.cmp(c) } }
+            let keep_k = std.num.min(num_beams, v)
+            for k in 0..keep_k {
+                let tok = order[k]
+                let seq = b.0.clone()
+                seq.push(tok)
+                cands.push((move seq, b.1 + step_lp[tok], cache.clone()))
+            }
+        }
+        if cands.len() == 0 { break }
+        std.slice.sort_by(mut cands) { a, c =>
+            let sa = a.1 / std.f64.max((a.0.len() - prompt_len).to_f64(), 1.0).pow(length_penalty)
+            let sc = c.1 / std.f64.max((c.0.len() - prompt_len).to_f64(), 1.0).pow(length_penalty)
+            if sc < sa { .Less } else if sc > sa { .Greater } else { .Equal }
+        }
+        beams = []
+        caches = []
+        let keep = std.num.min(num_beams, cands.len())
+        for i in 0..keep {
+            beams.push((cands[i].0.clone(), cands[i].1))
+            caches.push(cands[i].2.clone())
+        }
+    }
+    for b in beams { finished.push(b.clone()) }
+    std.slice.sort_by(mut finished) { a, c =>
+        let sa = a.1 / std.f64.max((a.0.len() - prompt_len).to_f64(), 1.0).pow(length_penalty)
+        let sc = c.1 / std.f64.max((c.0.len() - prompt_len).to_f64(), 1.0).pow(length_penalty)
+        if sc < sa { .Less } else if sc > sa { .Greater } else { .Equal }
+    }
+    if finished.len() > num_beams { finished = finished[0..num_beams].to_vec() }
+    g.grad_enabled = saved
+    move finished
 }

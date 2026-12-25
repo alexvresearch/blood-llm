@@ -1,28 +1,67 @@
 /// Byte-level Byte-Pair Encoding (BPE) tokenizer: lossless on arbitrary UTF-8 because the base
-/// vocabulary is all 256 byte values `0..=255`.
+/// vocabulary is all 256 byte values `0..=255`. Special tokens occupy IDs after the learned merges.
 namespace llm
 
 @derive(Copy, std.Eq, std.Show)
 pub struct MergeRule { pub left: u64, pub right: u64, pub merged: u64 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct SpecialTokens {
+    pub bos: Option<u64> = .None,
+    pub eos: Option<u64> = .None,
+    pub pad: Option<u64> = .None,
+    pub unk: Option<u64> = .None,
+}
+
 pub struct BpeTokenizer {
     pub merges: Vec<MergeRule>,
     pub vocab: Vec<Vec<u8>>,
+    pub special: SpecialTokens,
 }
 
 pub fn BpeTokenizer.vocab_size(tok: BpeTokenizer) -> u64 { tok.vocab.len() }
 
+priv fn pair_key(left: u64, right: u64) -> u64 { (left << 32) | right }
+
+priv fn apply_merge(ids: [u64], left: u64, right: u64, merged: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < ids.len() {
+        if i + 1 < ids.len() && ids[i] == left && ids[i + 1] == right {
+            out.push(merged)
+            i += 2
+        } else {
+            out.push(ids[i])
+            i += 1
+        }
+    }
+    move out
+}
+
+priv fn rebuild_vocab(merges: [MergeRule]) -> Vec<Vec<u8>> fails { torch.Error } {
+    let vocab: Vec<Vec<u8>> = [[b.to_u8()] for b in 0u64..256]
+    for rule in merges {
+        if rule.left >= vocab.len() || rule.right >= vocab.len() || rule.merged != vocab.len() {
+            fail torch.Error.BadArgument { name: "merges" }
+        }
+        let bytes = vocab[rule.left].clone()
+        for b in vocab[rule.right] { bytes.push(b) }
+        vocab.push(move bytes)
+    }
+    move vocab
+}
+
 /// Trains a byte-level BPE tokenizer up to `target_vocab_size` (minimum 256).
+/// Pair frequency is counted on the whole corpus; ties take the smaller `(left, right)` key.
 pub fn BpeTokenizer.train(corpus: str, target_vocab_size: u64) -> BpeTokenizer {
     let vocab: Vec<Vec<u8>> = [[b.to_u8()] for b in 0u64..256]
     let merges: Vec<MergeRule> = []
     let ids: Vec<u64> = [b.to_u64() for b in std.bytes.of_str(corpus)]
     let limit = if target_vocab_size > 256 { target_vocab_size } else { 256 }
     while vocab.len() < limit && ids.len() >= 2 {
-        // Count adjacent pairs using a deterministic map keyed by `(left << 32) | right`.
         let counts: Map<u64, u64> = Map.new<u64, u64>()
         for i in 0..ids.len() - 1 {
-            let key = (ids[i] << 32) | ids[i + 1]
+            let key = pair_key(ids[i], ids[i + 1])
             let prev = counts.lookup(key) ?? 0
             counts.insert(key, prev + 1)
         }
@@ -42,51 +81,160 @@ pub fn BpeTokenizer.train(corpus: str, target_vocab_size: u64) -> BpeTokenizer {
         for b in vocab[right] { bytes.push(b) }
         vocab.push(move bytes)
         merges.push(MergeRule { left, right, merged: new_id })
-        // Apply the newly learned merge across the corpus token sequence.
-        let next_ids: Vec<u64> = []
-        let i: u64 = 0
-        while i < ids.len() {
-            if i + 1 < ids.len() && ids[i] == left && ids[i + 1] == right {
-                next_ids.push(new_id)
-                i += 2
-            } else {
-                next_ids.push(ids[i])
-                i += 1
-            }
-        }
-        ids = move next_ids
+        ids = apply_merge(ids, left, right, new_id)
     }
-    BpeTokenizer { merges: move merges, vocab: move vocab }
+    BpeTokenizer { merges: move merges, vocab: move vocab, special: SpecialTokens {} }
+}
+
+/// Rebuilds a tokenizer from merge rules learned earlier.
+pub fn BpeTokenizer.from_merges(merges: [MergeRule], special: SpecialTokens = SpecialTokens {}) -> BpeTokenizer fails { torch.Error } {
+    let vocab = rebuild_vocab(merges)?
+    BpeTokenizer { merges: merges.to_vec(), vocab: move vocab, special }
+}
+
+/// Adds BOS/EOS/PAD/UNK tokens after the learned vocabulary. Existing special IDs stay unchanged.
+pub fn BpeTokenizer.with_special(tok: BpeTokenizer, bos: bool = true, eos: bool = true, pad: bool = true, unk: bool = false) -> BpeTokenizer {
+    let vocab = tok.vocab.clone()
+    let special = tok.special
+    if bos && special.bos.is_none() {
+        special.bos = .Some(vocab.len())
+        vocab.push([60, 98, 111, 115, 62]) // <bos>
+    }
+    if eos && special.eos.is_none() {
+        special.eos = .Some(vocab.len())
+        vocab.push([60, 101, 111, 115, 62]) // <eos>
+    }
+    if pad && special.pad.is_none() {
+        special.pad = .Some(vocab.len())
+        vocab.push([60, 112, 97, 100, 62]) // <pad>
+    }
+    if unk && special.unk.is_none() {
+        special.unk = .Some(vocab.len())
+        vocab.push([60, 117, 110, 107, 62]) // <unk>
+    }
+    BpeTokenizer { merges: tok.merges.clone(), vocab: move vocab, special }
 }
 
 /// Encodes UTF-8 text into token IDs using the learned merge rules in training order.
 pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> {
-    let ids: Vec<u64> = [b.to_u64() for b in std.bytes.of_str(text)]
+    tok.encode_bytes(std.bytes.of_str(text))
+}
+
+/// Encodes a raw byte sequence. Unknown bytes cannot occur: every byte is in the base vocabulary.
+pub fn BpeTokenizer.encode_bytes(tok: BpeTokenizer, bytes: [u8]) -> Vec<u64> {
+    let ids: Vec<u64> = [b.to_u64() for b in bytes]
     for rule in tok.merges {
         if ids.len() < 2 { break }
-        let out: Vec<u64> = []
-        let i: u64 = 0
-        while i < ids.len() {
-            if i + 1 < ids.len() && ids[i] == rule.left && ids[i + 1] == rule.right {
-                out.push(rule.merged)
-                i += 2
-            } else {
-                out.push(ids[i])
-                i += 1
-            }
-        }
-        ids = move out
+        ids = apply_merge(ids, rule.left, rule.right, rule.merged)
     }
     move ids
 }
 
-/// Decodes token IDs back into a UTF-8 string (lossy only if given malformed byte tokens).
-pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u64]) -> str {
+/// Encodes text and optionally wraps it with BOS/EOS when those special tokens exist.
+pub fn BpeTokenizer.encode_with_special(tok: BpeTokenizer, text: str, add_bos: bool = false, add_eos: bool = false) -> Vec<u64> {
+    let body = tok.encode(text)
+    let ids: Vec<u64> = []
+    if add_bos {
+        if tok.special.bos is .Some(id) { ids.push(id) }
+    }
+    for x in body { ids.push(x) }
+    if add_eos {
+        if tok.special.eos is .Some(id) { ids.push(id) }
+    }
+    move ids
+}
+
+/// Encodes a batch of strings independently.
+pub fn BpeTokenizer.encode_batch(tok: BpeTokenizer, texts: [str]) -> Vec<Vec<u64>> {
+    [tok.encode(t) for t in texts]
+}
+
+priv fn is_special(tok: BpeTokenizer, id: u64) -> bool {
+    (tok.special.bos is .Some(v) && v == id)
+        || (tok.special.eos is .Some(v) && v == id)
+        || (tok.special.pad is .Some(v) && v == id)
+        || (tok.special.unk is .Some(v) && v == id)
+}
+
+/// Bytes for one token ID, or empty when the ID is out of range.
+pub fn BpeTokenizer.token_bytes(tok: BpeTokenizer, id: u64) -> Vec<u8> {
+    if id < tok.vocab.len() { tok.vocab[id].clone() } else { [] }
+}
+
+/// Decodes token IDs back into a UTF-8 string. Special tokens are omitted unless `keep_special`.
+pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u64], keep_special: bool = false) -> str {
+    std.text.from_utf8_lossy(tok.decode_bytes(ids, keep_special).view_of())
+}
+
+pub fn BpeTokenizer.decode_bytes(tok: BpeTokenizer, ids: [u64], keep_special: bool = false) -> Vec<u8> {
     let raw: Vec<u8> = []
     for id in ids {
+        if !keep_special && is_special(tok, id) { continue }
         if id < tok.vocab.len() {
             for b in tok.vocab[id] { raw.push(b) }
+        } else if tok.special.unk is .Some(unk) && unk < tok.vocab.len() {
+            for b in tok.vocab[unk] { raw.push(b) }
         }
     }
-    std.text.from_utf8_lossy(raw.view_of())
+    move raw
+}
+
+/// Serialises merges and special IDs as a deterministic text blob.
+pub fn BpeTokenizer.save(tok: BpeTokenizer) -> str {
+    let out = "llm-bpe-v1\n"
+    out.push("${tok.merges.len()}\n")
+    for rule in tok.merges { out.push("${rule.left} ${rule.right} ${rule.merged}\n") }
+    let bos = if tok.special.bos is .Some(v) { v.to_i64() } else { -1 }
+    let eos = if tok.special.eos is .Some(v) { v.to_i64() } else { -1 }
+    let pad = if tok.special.pad is .Some(v) { v.to_i64() } else { -1 }
+    let unk = if tok.special.unk is .Some(v) { v.to_i64() } else { -1 }
+    out.push("$bos $eos $pad $unk\n")
+    move out
+}
+
+fn parse_opt_id(n: i64) -> Option<u64> {
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+/// Loads a tokenizer written by `save`.
+pub fn BpeTokenizer.load(text: str) -> BpeTokenizer fails { torch.Error } {
+    let lines = text.lines()
+    if lines.len() < 3 || lines[0] != "llm-bpe-v1" { fail torch.Error.BadArgument { name: "tokenizer" } }
+    let n = try { std.num.parse_u64(lines[1].trim())? } catch { _ => fail torch.Error.BadArgument { name: "tokenizer" } }
+    if lines.len() < n + 3 { fail torch.Error.BadArgument { name: "tokenizer" } }
+    let merges: Vec<MergeRule> = []
+    for i in 0..n {
+        let parts = lines[i + 2].trim().split(" ")
+        if parts.len() != 3 { fail torch.Error.BadArgument { name: "merges" } }
+        let left = try { std.num.parse_u64(parts[0])? } catch { _ => fail torch.Error.BadArgument { name: "merges" } }
+        let right = try { std.num.parse_u64(parts[1])? } catch { _ => fail torch.Error.BadArgument { name: "merges" } }
+        let merged = try { std.num.parse_u64(parts[2])? } catch { _ => fail torch.Error.BadArgument { name: "merges" } }
+        merges.push(MergeRule { left, right, merged })
+    }
+    let spec = lines[n + 2].trim().split(" ")
+    if spec.len() != 4 { fail torch.Error.BadArgument { name: "special" } }
+    let bos = try { std.num.parse_i64(spec[0])? } catch { _ => fail torch.Error.BadArgument { name: "special" } }
+    let eos = try { std.num.parse_i64(spec[1])? } catch { _ => fail torch.Error.BadArgument { name: "special" } }
+    let pad = try { std.num.parse_i64(spec[2])? } catch { _ => fail torch.Error.BadArgument { name: "special" } }
+    let unk = try { std.num.parse_i64(spec[3])? } catch { _ => fail torch.Error.BadArgument { name: "special" } }
+    let special = SpecialTokens { bos: parse_opt_id(bos), eos: parse_opt_id(eos), pad: parse_opt_id(pad), unk: parse_opt_id(unk) }
+    let tok = BpeTokenizer.from_merges(merges, SpecialTokens {})?
+    let vocab = tok.vocab.clone()
+    if special.bos is .Some(id) {
+        if id != vocab.len() { fail torch.Error.BadArgument { name: "bos" } }
+        vocab.push([60, 98, 111, 115, 62])
+    }
+    if special.eos is .Some(id) {
+        if id != vocab.len() { fail torch.Error.BadArgument { name: "eos" } }
+        vocab.push([60, 101, 111, 115, 62])
+    }
+    if special.pad is .Some(id) {
+        if id != vocab.len() { fail torch.Error.BadArgument { name: "pad" } }
+        vocab.push([60, 112, 97, 100, 62])
+    }
+    if special.unk is .Some(id) {
+        if id != vocab.len() { fail torch.Error.BadArgument { name: "unk" } }
+        vocab.push([60, 117, 110, 107, 62])
+    }
+    BpeTokenizer { merges: tok.merges, vocab: move vocab, special }
 }

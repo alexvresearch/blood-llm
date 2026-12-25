@@ -1,23 +1,56 @@
 /// Rotary Positional Embeddings (RoPE) for decoder-only attention.
+/// Adjacent even/odd pairs are rotated (GPT-J / NeoX interleaved layout).
 namespace llm
 
-pub struct RopeTable { pub cos: Vec<f64>, pub sin: Vec<f64>, pub head_dim: u64, pub max_seq: u64 }
+@derive(Copy, std.Eq, std.Show)
+pub enum RopeLayout { Interleaved, Half }
+
+pub struct RopeTable {
+    pub cos: Vec<f64>,
+    pub sin: Vec<f64>,
+    pub head_dim: u64,
+    pub max_seq: u64,
+    pub base: f64,
+    pub scale: f64,
+    pub layout: RopeLayout,
+}
 
 /// Precomputes `(cos, sin)` rotation tables of shape `[max_seq, head_dim / 2]`.
-pub fn RopeTable.new(head_dim: u64, max_seq: u64, base: f64 = 10000.0) -> RopeTable fails { torch.Error } {
+/// `scale` stretches positions (`position / scale`); `scale = 1` is unscaled RoPE.
+/// `ntk_alpha > 1` raises the base as NTK-aware scaled RoPE: `base * alpha^(dim/(dim-2))`.
+pub fn RopeTable.new(
+    head_dim: u64, max_seq: u64, base: f64 = 10000.0, scale: f64 = 1.0, ntk_alpha: f64 = 1.0,
+    layout: RopeLayout = .Interleaved,
+) -> RopeTable fails { torch.Error } {
     if head_dim == 0 || head_dim % 2 != 0 { fail torch.Error.BadArgument { name: "head_dim" } }
+    if max_seq == 0 { fail torch.Error.BadArgument { name: "max_seq" } }
+    if scale <= 0.0 { fail torch.Error.BadArgument { name: "scale" } }
+    if ntk_alpha <= 0.0 { fail torch.Error.BadArgument { name: "ntk_alpha" } }
+    let used_base = if ntk_alpha == 1.0 {
+        base
+    } else {
+        base * ntk_alpha.pow(head_dim.to_f64() / (head_dim.to_f64() - 2.0))
+    }
     let half = head_dim / 2
     let cos: Vec<f64> = Vec.with_capacity<f64>(max_seq * half)
     let sin: Vec<f64> = Vec.with_capacity<f64>(max_seq * half)
     for pos in 0..max_seq {
+        let t = pos.to_f64() / scale
         for i in 0..half {
-            let freq = 1.0 / base.pow((2 * i).to_f64() / head_dim.to_f64())
-            let angle = pos.to_f64() * freq
+            let freq = 1.0 / used_base.pow((2 * i).to_f64() / head_dim.to_f64())
+            let angle = t * freq
             cos.push(angle.cos())
             sin.push(angle.sin())
         }
     }
-    RopeTable { cos: move cos, sin: move sin, head_dim, max_seq }
+    RopeTable { cos: move cos, sin: move sin, head_dim, max_seq, base: used_base, scale, layout }
+}
+
+priv fn pair_index(layout: RopeLayout, i: u64, half: u64) -> (u64, u64) {
+    match layout {
+        .Interleaved => (2 * i, 2 * i + 1),
+        .Half => (i, i + half),
+    }
 }
 
 /// Applies RoPE rotation to a raw vector slice of shape `[batch * heads, seq, head_dim]`,
@@ -37,10 +70,11 @@ pub fn apply_rope_values(
             for i in 0..half {
                 let c = table.cos[t_off + i]
                 let sn = table.sin[t_off + i]
-                let x0 = out[base + 2 * i].to_f64()
-                let x1 = out[base + 2 * i + 1].to_f64()
-                out[base + 2 * i] = (x0 * c - x1 * sn).to_f32()
-                out[base + 2 * i + 1] = (x0 * sn + x1 * c).to_f32()
+                let (i0, i1) = pair_index(table.layout, i, half)
+                let x0 = out[base + i0].to_f64()
+                let x1 = out[base + i1].to_f64()
+                out[base + i0] = (x0 * c - x1 * sn).to_f32()
+                out[base + i1] = (x0 * sn + x1 * c).to_f32()
             }
         }
     }
@@ -66,10 +100,37 @@ pub fn apply_rope(
     }
     let cos_t = g.tensor(cos_v, [1, 1, seq_len, half])?
     let sin_t = g.tensor(sin_v, [1, 1, seq_len, half])?
-    let x_even = g.slice(x, 3, 0, table.head_dim.to_i64(), 2)?
-    let x_odd = g.slice(x, 3, 1, table.head_dim.to_i64(), 2)?
-    let r_even = g.sub(g.mul(x_even, cos_t)?, g.mul(x_odd, sin_t)?)?
-    let r_odd = g.add(g.mul(x_even, sin_t)?, g.mul(x_odd, cos_t)?)?
-    let stacked = g.stack([r_even, r_odd], 4)?
-    g.reshape(stacked, [dims[0].to_i64(), dims[1].to_i64(), seq_len.to_i64(), table.head_dim.to_i64()])?
+    match table.layout {
+        .Interleaved => {
+            let x_even = g.slice(x, 3, 0, table.head_dim.to_i64(), 2)?
+            let x_odd = g.slice(x, 3, 1, table.head_dim.to_i64(), 2)?
+            let r_even = g.sub(g.mul(x_even, cos_t)?, g.mul(x_odd, sin_t)?)?
+            let r_odd = g.add(g.mul(x_even, sin_t)?, g.mul(x_odd, cos_t)?)?
+            let stacked = g.stack([r_even, r_odd], 4)?
+            g.reshape(stacked, [dims[0].to_i64(), dims[1].to_i64(), seq_len.to_i64(), table.head_dim.to_i64()])?
+        }
+        .Half => {
+            let x1 = g.slice(x, 3, 0, half.to_i64())?
+            let x2 = g.slice(x, 3, half.to_i64(), table.head_dim.to_i64())?
+            let r1 = g.sub(g.mul(x1, cos_t)?, g.mul(x2, sin_t)?)?
+            let r2 = g.add(g.mul(x1, sin_t)?, g.mul(x2, cos_t)?)?
+            g.cat([r1, r2], 3)?
+        }
+    }
+}
+
+/// Inverse rotation, used to check that RoPE is orthogonal.
+pub fn apply_rope_inverse_values(
+    table: RopeTable, data: [f32], batch_heads: u64, seq_len: u64, pos_offset: u64 = 0,
+) -> Vec<f32> fails { torch.Error } {
+    let flipped = RopeTable {
+        cos: table.cos.clone(),
+        sin: [(-s) for s in table.sin],
+        head_dim: table.head_dim,
+        max_seq: table.max_seq,
+        base: table.base,
+        scale: table.scale,
+        layout: table.layout,
+    }
+    apply_rope_values(flipped, data, batch_heads, seq_len, pos_offset)?
 }

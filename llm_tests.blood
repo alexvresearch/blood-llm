@@ -130,3 +130,105 @@ test "tied weights reduce parameter count, safetensors round-trips, and beam sea
         assert multi[0].1 >= multi[1].1 && multi[1].1 >= multi[2].1
     }
 }
+
+test "BPE save/load, special tokens and batch encode round-trip" {
+    let corpus = "banana bandana banana bandana banana bandana"
+    let tok = BpeTokenizer.train(corpus, 270).with_special()
+    assert tok.special.bos is .Some(_)
+    assert tok.special.eos is .Some(_)
+    let blob = tok.save()
+    let loaded = BpeTokenizer.load(blob)?
+    assert loaded.vocab_size() == tok.vocab_size()
+    assert loaded.encode(corpus) == tok.encode(corpus)
+    let wrapped = tok.encode_with_special("bandana", true, true)
+    let .Some(bos) = tok.special.bos else { assert false; return }
+    let .Some(eos) = tok.special.eos else { assert false; return }
+    assert wrapped[0] == bos
+    assert wrapped[wrapped.len() - 1] == eos
+    assert tok.decode(wrapped) == "bandana"
+    let batch = tok.encode_batch(["banana", "bandana"])
+    assert batch.len() == 2
+    assert tok.decode(batch[0]) == "banana"
+}
+
+test "RoPE inverse restores the original vector and half layout preserves norms" {
+    let x: Vec<f32> = [1.0, 2.0, -3.0, 4.0, 0.5, -1.5, 2.5, -0.5]
+    let rope = RopeTable.new(4, 8)?
+    let rot = apply_rope_values(rope, x, 1, 2, 1)?
+    let back = apply_rope_inverse_values(rope, rot, 1, 2, 1)?
+    for i in 0..x.len() { assert (x[i] - back[i]).abs() < 1e-5f32 }
+    let half = RopeTable.new(4, 8, 10000.0, 1.0, 1.0, .Half)?
+    let rot_h = apply_rope_values(half, x, 1, 2, 0)?
+    for s in 0u64..2 {
+        let n1: f64 = 0.0
+        let n2: f64 = 0.0
+        for d in 0u64..4 {
+            n1 += x[s * 4 + d].to_f64() * x[s * 4 + d].to_f64()
+            n2 += rot_h[s * 4 + d].to_f64() * rot_h[s * 4 + d].to_f64()
+        }
+        assert (n1 - n2).abs() < 1e-5
+    }
+}
+
+test "SwiGLU and GQA produce the documented output shapes" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(5)
+        let f = SwiGLU.new(mut g, "ffn", 8, 16)?
+        let x = g.tensor([0.1, -0.2, 0.3, -0.4, 0.5, 0.0, -0.1, 0.2], [1, 1, 8])?
+        let y = f.forward(mut g, x)?
+        assert g.shape(y)? == [1, 1, 8]
+        let cfg = LlmConfig { vocab_size: 8, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 1, hidden_dim: 16, max_seq: 4 }
+        let attn = GroupedQueryAttention.new(mut g, "attn", cfg)?
+        let rope = RopeTable.new(2, 4)?
+        let xin_data: Vec<f32> = [0.1 for _ in 0u64..16]
+        let xin = g.tensor(xin_data, [1, 2, 8])?
+        let out = attn.forward(mut g, xin, rope)?
+        assert g.shape(out)? == [1, 2, 8]
+    }
+}
+
+test "KV cache clear, overflow and cached beam search agree with full recompute" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(19)
+        let cfg = LlmConfig { vocab_size: 12, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 2, hidden_dim: 16, max_seq: 12 }
+        let model = LlmModel.new(mut g, cfg)?
+        let cache = KvCache.new(cfg, 1)
+        let _ = model.forward_cached(mut g, [1, 4, 2], 1, 3, mut cache)?
+        assert cache.len() == 3
+        cache.clear()
+        assert cache.len() == 0
+        let overflow = try { model.forward_cached(mut g, [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4], 1, 13, mut cache)?; false } catch { torch.Error.BadArgument { .. } => true, _ => false }
+        assert overflow
+        let prompt: [u64] = [1, 4, 2]
+        let full = beam_search(mut g, model, prompt, 3, 2)?
+        let cached = beam_search_cached(mut g, model, prompt, 3, 2)?
+        assert cached.len() == full.len()
+        assert cached[0].0 == full[0].0
+        let greedy = generate(mut g, model, prompt, 4, .Greedy)?
+        let cached_gen = generate_cached(mut g, model, prompt, 4, .Greedy)?
+        assert cached_gen == greedy
+    }
+}
+
+test "temperature zero, min-p and nucleus sampling stay inside the kept support" {
+    let r = std.rand.seeded(7)
+    assert sample([0.1, 3.0, 0.2], .Temperature { temp: 0.0 }, mut r) == 1
+    for _ in 0u64..30 {
+        let id = sample([5.0, 4.0, -20.0, -20.0], .MinP { p: 0.5, temp: 1.0 }, mut r)
+        assert id == 0 || id == 1
+    }
+    let p = token_probs([0.0, 0.0], 1.0)
+    assert (p[0] - 0.5).abs() < 1e-12 && (p[1] - 0.5).abs() < 1e-12
+    let seen = apply_repetition_penalty([2.0, 2.0, 2.0], [1], 2.0)
+    assert seen[1] == 1.0
+}
+
+test "recorded NumPy reference answers match BPE, RoPE, RMSNorm, SwiGLU, GQA forward and KV cache" {
+    provide { blas.Ref, std.sys.Host } {
+        let text = load_cases()?
+        let n = replay_cases(text)?
+        assert n >= 8
+        let err = replay_model_and_cache(text)?
+        assert err < 2e-4
+    }
+}

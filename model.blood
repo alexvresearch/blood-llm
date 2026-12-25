@@ -13,7 +13,27 @@ pub struct LlmConfig {
     pub max_seq: u64,
     pub eps: f64 = 1e-6,
     pub rope_base: f64 = 10000.0,
+    pub rope_scale: f64 = 1.0,
+    pub rope_ntk: f64 = 1.0,
+    pub rope_layout: RopeLayout = .Interleaved,
     pub tie_weights: bool = false,
+}
+
+pub fn LlmConfig.head_dim(cfg: LlmConfig) -> u64 fails { torch.Error } {
+    if cfg.n_heads == 0 || cfg.d_model % cfg.n_heads != 0 { fail torch.Error.BadArgument { name: "n_heads" } }
+    cfg.d_model / cfg.n_heads
+}
+
+pub fn LlmConfig.validate(cfg: LlmConfig) -> LlmConfig fails { torch.Error } {
+    if cfg.vocab_size == 0 { fail torch.Error.BadArgument { name: "vocab_size" } }
+    if cfg.d_model == 0 { fail torch.Error.BadArgument { name: "d_model" } }
+    if cfg.n_layers == 0 { fail torch.Error.BadArgument { name: "n_layers" } }
+    if cfg.hidden_dim == 0 { fail torch.Error.BadArgument { name: "hidden_dim" } }
+    if cfg.max_seq == 0 { fail torch.Error.BadArgument { name: "max_seq" } }
+    if cfg.n_kv_heads == 0 || cfg.n_heads % cfg.n_kv_heads != 0 { fail torch.Error.BadArgument { name: "n_kv_heads" } }
+    let _ = cfg.head_dim()?
+    if cfg.eps <= 0.0 { fail torch.Error.BadArgument { name: "eps" } }
+    cfg
 }
 
 pub struct GroupedQueryAttention {
@@ -27,10 +47,8 @@ pub struct GroupedQueryAttention {
 }
 
 pub fn GroupedQueryAttention.new(mut g: torch.Graph, name: str, cfg: LlmConfig) -> GroupedQueryAttention fails { torch.Error } {
-    if cfg.n_heads == 0 || cfg.n_kv_heads == 0 || cfg.d_model % cfg.n_heads != 0 || cfg.n_heads % cfg.n_kv_heads != 0 {
-        fail torch.Error.BadArgument { name: "n_heads" }
-    }
-    let head_dim = cfg.d_model / cfg.n_heads
+    let cfg = cfg.validate()?
+    let head_dim = cfg.head_dim()?
     let wq = torch.Linear.new(mut g, "$name.wq", cfg.d_model, cfg.n_heads * head_dim, false)?
     let wk = torch.Linear.new(mut g, "$name.wk", cfg.d_model, cfg.n_kv_heads * head_dim, false)?
     let wv = torch.Linear.new(mut g, "$name.wv", cfg.d_model, cfg.n_kv_heads * head_dim, false)?
@@ -54,7 +72,6 @@ pub fn GroupedQueryAttention.forward(
     v = g.transpose(v, 1, 2)?
     q = apply_rope(mut g, rope, q, 0)?
     k = apply_rope(mut g, rope, k, 0)?
-    // Repeat KV heads when n_kv_heads < n_heads (Grouped-Query / Multi-Query Attention).
     let groups = a.n_heads / a.n_kv_heads
     if groups > 1 {
         k = g.repeat_interleave(k, groups, 1)?
@@ -75,6 +92,7 @@ pub fn GroupedQueryAttention.forward(
 /// `SwiGLU`: `w_down(silu(w_gate(x)) * w_up(x))`.
 pub struct SwiGLU { pub w_gate: torch.Linear, pub w_up: torch.Linear, pub w_down: torch.Linear }
 pub fn SwiGLU.new(mut g: torch.Graph, name: str, d_model: u64, hidden_dim: u64) -> SwiGLU fails { torch.Error } {
+    if d_model == 0 || hidden_dim == 0 { fail torch.Error.BadArgument { name: "hidden_dim" } }
     SwiGLU {
         w_gate: torch.Linear.new(mut g, "$name.w_gate", d_model, hidden_dim, false)?,
         w_up: torch.Linear.new(mut g, "$name.w_up", d_model, hidden_dim, false)?,
@@ -97,6 +115,7 @@ pub struct DecoderBlock {
     pub eps: f64,
 }
 pub fn DecoderBlock.new(mut g: torch.Graph, name: str, cfg: LlmConfig) -> DecoderBlock fails { torch.Error } {
+    let cfg = cfg.validate()?
     let norm1 = g.parameter("$name.norm1", [1.0f32 for _ in 0..cfg.d_model], [cfg.d_model])?
     let attn = GroupedQueryAttention.new(mut g, "$name.attn", cfg)?
     let norm2 = g.parameter("$name.norm2", [1.0f32 for _ in 0..cfg.d_model], [cfg.d_model])?
@@ -122,6 +141,7 @@ pub struct LlmModel {
     pub rope: RopeTable,
 }
 pub fn LlmModel.new(mut g: torch.Graph, cfg: LlmConfig) -> LlmModel fails { torch.Error } {
+    let cfg = cfg.validate()?
     let embed = torch.Embedding.new(mut g, "tok_embeddings", cfg.vocab_size, cfg.d_model)?
     let blocks: Vec<DecoderBlock> = []
     for i in 0..cfg.n_layers { blocks.push(DecoderBlock.new(mut g, "layers.$i", cfg)?) }
@@ -131,9 +151,12 @@ pub fn LlmModel.new(mut g: torch.Graph, cfg: LlmConfig) -> LlmModel fails { torc
     } else {
         .Some(torch.Linear.new(mut g, "lm_head", cfg.d_model, cfg.vocab_size, false)?)
     }
-    let rope = RopeTable.new(cfg.d_model / cfg.n_heads, cfg.max_seq, cfg.rope_base)?
+    let rope = RopeTable.new(cfg.head_dim()?, cfg.max_seq, cfg.rope_base, cfg.rope_scale, cfg.rope_ntk, cfg.rope_layout)?
     LlmModel { cfg, embed: move embed, blocks: move blocks, final_norm, lm_head: move lm_head, rope: move rope }
 }
+
+/// Number of trainable parameter tensors currently registered on the graph.
+pub fn LlmModel.parameter_tensors(m: LlmModel, g: torch.Graph) -> u64 { g.parameters().len() }
 
 /// Projects normalized hidden states `[batch, seq, d_model]` to vocab logits.
 pub fn LlmModel.project_logits(m: LlmModel, mut g: torch.Graph, h: torch.Tensor) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
@@ -146,12 +169,19 @@ pub fn LlmModel.project_logits(m: LlmModel, mut g: torch.Graph, h: torch.Tensor)
     }
 }
 
-/// Forward pass returning logits of shape `[batch, seq, vocab_size]`.
-pub fn LlmModel.forward(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
-    if seq > m.cfg.max_seq { fail torch.Error.BadArgument { name: "seq" } }
+/// Hidden states after the final RMSNorm, shape `[batch, seq, d_model]`.
+pub fn LlmModel.hidden(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if seq == 0 || seq > m.cfg.max_seq { fail torch.Error.BadArgument { name: "seq" } }
+    if tokens.len() != batch * seq { fail torch.Error.BadArgument { name: "tokens" } }
+    for id in tokens { if id >= m.cfg.vocab_size { fail torch.Error.BadArgument { name: "tokens" } } }
     let x = m.embed.forward(mut g, tokens, [batch, seq])?
     for b in m.blocks { x = b.forward(mut g, x, m.rope)? }
-    let h = g.rms_norm(x, 1, .Some(m.final_norm), m.cfg.eps)?
+    g.rms_norm(x, 1, .Some(m.final_norm), m.cfg.eps)?
+}
+
+/// Forward pass returning logits of shape `[batch, seq, vocab_size]`.
+pub fn LlmModel.forward(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let h = m.hidden(mut g, tokens, batch, seq)?
     m.project_logits(mut g, h)?
 }
 
@@ -159,6 +189,7 @@ pub fn LlmModel.forward(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u
 pub fn LlmModel.loss(
     m: LlmModel, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
     let logits = m.forward(mut g, tokens, batch, seq)?
     let flat = g.reshape(logits, [(batch * seq).to_i64(), m.cfg.vocab_size.to_i64()])?
     g.cross_entropy(flat, targets)?
@@ -170,4 +201,25 @@ pub fn LlmModel.perplexity(
 ) -> f64 needs { blas.Blas } fails { torch.Error, blas.Error } {
     let l = m.loss(mut g, tokens, targets, batch, seq)?
     g.item(l)?.exp()
+}
+
+/// Copies every named parameter from the graph into host buffers, in `g.names()` order.
+pub fn snapshot_weights(g: torch.Graph) -> Vec<(str, Vec<f32>)> fails { torch.Error } {
+    let out: Vec<(str, Vec<f32>)> = []
+    for name in g.names() {
+        let t = g.named(name)?
+        out.push((name.clone(), g.values(t)?.to_vec()))
+    }
+    move out
+}
+
+/// Overwrites named parameters from a snapshot produced by `snapshot_weights`.
+pub fn restore_weights(mut g: torch.Graph, snap: [(str, Vec<f32>)]) -> u64 fails { torch.Error } {
+    let n: u64 = 0
+    for (name, data) in snap {
+        let t = g.named(name)?
+        g.assign(t, data)?
+        n += 1
+    }
+    n
 }
