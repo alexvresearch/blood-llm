@@ -532,3 +532,112 @@ test "config JSON, native checkpoints, Hugging Face names and F16 tensors round-
         for i in 0..orig.len() { assert (orig[i] - file_logits[i]).abs() < 1e-6f32 }
     }
 }
+
+test "GPT-2 fused c_attn splits and sharded checkpoints reload" {
+    provide { blas.Ref, std.sys.Host } {
+        let fused: Vec<f32> = [((i).to_f64() / 100.0).to_f32() for i in 0u64..8 * 24]
+        let packed = pack_safetensors(
+            ["transformer.h.0.attn.c_attn.weight"],
+            [[8, 24]],
+            [fused.clone()],
+        )?
+        let split = expand_hf_tensors(unpack_safetensors(packed)?)?
+        assert split.len() == 3
+        assert split[0].name == "layers.0.attn.wq.weight"
+        assert split[0].shape == [8, 8]
+        for inn in 0u64..8 {
+            for out in 0u64..8 {
+                assert split[0].data[out * 8 + inn] == fused[inn * 24 + out]
+                assert split[1].data[out * 8 + inn] == fused[inn * 24 + 8 + out]
+                assert split[2].data[out * 8 + inn] == fused[inn * 24 + 16 + out]
+            }
+        }
+        let g = torch.Graph.new(23)
+        let cfg = LlmConfig { vocab_size: 10, d_model: 8, n_heads: 2, n_kv_heads: 2, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+        let model = LlmModel.new(mut g, cfg)?
+        let orig = g.values(model.forward(mut g, [0, 3, 5], 1, 3)?)?.to_vec()
+        let names = g.names()
+        let mid = names.len() / 2
+        let n1: Vec<str> = []
+        let s1: Vec<Vec<u64>> = []
+        let t1: Vec<Vec<f32>> = []
+        let n2: Vec<str> = []
+        let s2: Vec<Vec<u64>> = []
+        let t2: Vec<Vec<f32>> = []
+        for i in 0..names.len() {
+            let t = g.named(names[i])?
+            if i < mid {
+                n1.push(names[i].clone()); s1.push(g.shape(t)?.to_vec()); t1.push(g.values(t)?.to_vec())
+            } else {
+                n2.push(names[i].clone()); s2.push(g.shape(t)?.to_vec()); t2.push(g.values(t)?.to_vec())
+            }
+        }
+        std.sys.Fs.write("/tmp/llm-shard-a.safetensors", pack_safetensors(n1, s1, t1)?)?
+        std.sys.Fs.write("/tmp/llm-shard-b.safetensors", pack_safetensors(n2, s2, t2)?)?
+        let index = "{\"weight_map\":{"
+        for i in 0..names.len() {
+            if i > 0 { index.push(",") }
+            let file = if i < mid { "llm-shard-a.safetensors" } else { "llm-shard-b.safetensors" }
+            index.push("\"${names[i]}\":\"$file\"")
+        }
+        index.push("}}")
+        std.sys.Fs.write("/tmp/model.safetensors.index.json", std.bytes.of_str(index))?
+        let g2 = torch.Graph.new(5)
+        let m2 = LlmModel.new(mut g2, cfg)?
+        let n = load_sharded_checkpoint(mut g2, "/tmp", false, true)?
+        assert n == g.parameters().len()
+        let got = g2.values(m2.forward(mut g2, [0, 3, 5], 1, 3)?)?.to_vec()
+        for i in 0..orig.len() { assert (orig[i] - got[i]).abs() < 1e-6f32 }
+    }
+}
+
+test "tokenizer.json ByteLevel regex, lowercase and prefix space change encodings" {
+    let tok = BpeTokenizer.from_merges([MergeRule { left: 98, right: 32, merged: 256 }])?
+    let plain = tok.encode("abab")
+    tok.gpt2_regex = true
+    tok.byte_level = true
+    let split = tok.encode("ab ab")
+    tok.gpt2_regex = false
+    let joined = tok.encode("ab ab")
+    assert split != joined
+    assert joined == [97, 256, 97, 98]
+    assert split == [97, 98, 32, 97, 98]
+    tok.lowercase = true
+    assert tok.encode("ABAB") == tok.encode("abab")
+    tok.lowercase = false
+    let json = "{\"normalizer\":{\"type\":\"Lowercase\"},\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"use_regex\":true},\"model\":{\"type\":\"BPE\",\"vocab\":{"
+    let enc = gpt2_byte_encoder()
+    for b in 0u64..256 {
+        if b > 0 { json.push(",") }
+        json.push("\"${gpt2_codepoint_for_test(enc[b])}\":$b")
+    }
+    json.push("},\"merges\":[]}}")
+    let loaded = BpeTokenizer.load_json(json)?
+    assert loaded.lowercase && loaded.gpt2_regex && loaded.add_prefix_space
+    assert loaded.encode("Hi") == loaded.encode(" hi")
+    assert plain.len() > 0
+}
+
+test "RoPE and a sliding window continue past the precomputed max_seq table" {
+    provide { blas.Ref } {
+        let x: Vec<f32> = [1.0, 2.0, -3.0, 4.0]
+        let short = RopeTable.new(4, 4)?
+        let long = RopeTable.new(4, 12)?
+        let a = apply_rope_values(short, x, 1, 1, 6)?
+        let b = apply_rope_values(long, x, 1, 1, 6)?
+        for i in 0..x.len() { assert (a[i] - b[i]).abs() < 1e-5f32 }
+        let g = torch.Graph.new(19)
+        let cfg = LlmConfig { vocab_size: 12, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+        let model = LlmModel.new(mut g, cfg)?
+        let cache = KvCache.new(cfg, 1, 4)
+        for t in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 1] {
+            let logits = model.forward_cached(mut g, [t], 1, 1, mut cache, [])?
+            assert g.shape(logits)? == [1, 1, 12]
+            g.clear()
+        }
+        assert cache.len() == 4
+        assert cache.dropped == 6
+        let out = generate_cached_with(mut g, model, [1, 2, 3], 8, .Greedy, GenerateOptions { window: 4 })?
+        assert out.len() == 11
+    }
+}

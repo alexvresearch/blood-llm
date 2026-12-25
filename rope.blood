@@ -13,6 +13,7 @@ pub struct RopeTable {
     pub base: f64,
     pub scale: f64,
     pub layout: RopeLayout,
+    pub sin_sign: f64 = 1.0,
 }
 
 /// Precomputes `(cos, sin)` rotation tables of shape `[max_seq, head_dim / 2]`.
@@ -43,7 +44,19 @@ pub fn RopeTable.new(
             sin.push(angle.sin())
         }
     }
-    RopeTable { cos: move cos, sin: move sin, head_dim, max_seq, base: used_base, scale, layout }
+    RopeTable { cos: move cos, sin: move sin, head_dim, max_seq, base: used_base, scale, layout, sin_sign: 1.0 }
+}
+
+/// `(cos, sin)` for one pair at any absolute position. Positions past the table are computed from `base` and `scale`.
+priv fn rope_pair(table: RopeTable, pos: u64, i: u64) -> (f64, f64) {
+    let half = table.head_dim / 2
+    if pos < table.max_seq {
+        return (table.cos[pos * half + i], table.sin[pos * half + i])
+    }
+    let t = pos.to_f64() / table.scale
+    let freq = 1.0 / table.base.pow((2 * i).to_f64() / table.head_dim.to_f64())
+    let angle = t * freq
+    (angle.cos(), table.sin_sign * angle.sin())
 }
 
 priv fn pair_index(layout: RopeLayout, i: u64, half: u64) -> (u64, u64) {
@@ -60,16 +73,13 @@ pub fn apply_rope_values(
 ) -> Vec<f32> fails { torch.Error } {
     let d = table.head_dim
     let half = d / 2
-    if pos_offset + seq_len > table.max_seq { fail torch.Error.BadArgument { name: "pos_offset" } }
     if data.len() != batch_heads * seq_len * d { fail torch.Error.Shape { left: [data.len()], right: [batch_heads * seq_len * d] } }
     let out = data.to_vec()
     for bh in 0..batch_heads {
         for s in 0..seq_len {
             let base = (bh * seq_len + s) * d
-            let t_off = (pos_offset + s) * half
             for i in 0..half {
-                let c = table.cos[t_off + i]
-                let sn = table.sin[t_off + i]
+                let (c, sn) = rope_pair(table, pos_offset + s, i)
                 let (i0, i1) = pair_index(table.layout, i, half)
                 let x0 = out[base + i0].to_f64()
                 let x1 = out[base + i1].to_f64()
@@ -89,13 +99,13 @@ pub fn apply_rope(
     if dims.len() != 4 || dims[3] != table.head_dim { fail torch.Error.BadArgument { name: "x" } }
     let seq_len = dims[2]
     let half = table.head_dim / 2
-    if pos_offset + seq_len > table.max_seq { fail torch.Error.BadArgument { name: "pos_offset" } }
     let cos_v: Vec<f32> = Vec.with_capacity<f32>(seq_len * half)
     let sin_v: Vec<f32> = Vec.with_capacity<f32>(seq_len * half)
     for s in 0..seq_len {
         for i in 0..half {
-            cos_v.push(table.cos[(pos_offset + s) * half + i].to_f32())
-            sin_v.push(table.sin[(pos_offset + s) * half + i].to_f32())
+            let (c, sn) = rope_pair(table, pos_offset + s, i)
+            cos_v.push(c.to_f32())
+            sin_v.push(sn.to_f32())
         }
     }
     let cos_t = g.tensor(cos_v, [1, 1, seq_len, half])?
@@ -131,6 +141,7 @@ pub fn apply_rope_inverse_values(
         base: table.base,
         scale: table.scale,
         layout: table.layout,
+        sin_sign: -table.sin_sign,
     }
     apply_rope_values(flipped, data, batch_heads, seq_len, pos_offset)?
 }

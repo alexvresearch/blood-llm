@@ -233,17 +233,33 @@ pub fn generate_cached_with(
     strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
 ) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
-    if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
+    let window = if opt.window == 0 { model.cfg.max_seq } else { opt.window }
+    if window == 0 || window > model.cfg.max_seq { fail torch.Error.BadArgument { name: "window" } }
+    if window >= model.cfg.max_seq && prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
+    if prompt.len() > model.cfg.max_seq && window >= model.cfg.max_seq { fail torch.Error.BadArgument { name: "prompt" } }
     let seq = prompt.to_vec()
     let r = std.rand.seeded(opt.seed)
     let saved = g.grad_enabled
     g.grad_enabled = false
-    let cache = KvCache.new(model.cfg, 1)
+    let cache = KvCache.new(model.cfg, 1, window)
     let v = model.cfg.vocab_size
     let plen = seq.len()
-    let logits = model.forward_cached(mut g, seq, 1, plen, mut cache, [])?
+    let logits = if plen <= window {
+        model.forward_cached(mut g, seq, 1, plen, mut cache, [])?
+    } else {
+        let last: Option<torch.Tensor> = .None
+        let at: u64 = 0
+        while at < plen {
+            let take = std.num.min(window, plen - at)
+            last = .Some(model.forward_cached(mut g, seq[at..at + take], 1, take, mut cache, [])?)
+            at += take
+        }
+        let .Some(t) = last else { fail torch.Error.BadArgument { name: "prompt" } }
+        t
+    }
     let all = g.values(logits)?
-    let raw_last: Vec<f64> = [all[(plen - 1) * v + j].to_f64() for j in 0..v]
+    let last_row = if all.len() < v { fail torch.Error.BadArgument { name: "logits" } } else { all.len() / v - 1 }
+    let raw_last: Vec<f64> = [all[last_row * v + j].to_f64() for j in 0..v]
     let last = apply_generate_penalties(raw_last, seq, opt)
     g.clear()
     if max_new > 0 {
@@ -252,7 +268,7 @@ pub fn generate_cached_with(
         let stop_now = (opt.eos_id is .Some(eos) && next == eos && opt.min_new <= 1) || (sequence_ends_with(seq, opt.stop) && opt.min_new <= 1)
         if !stop_now {
             for step in 1..max_new {
-                if cache.len() >= model.cfg.max_seq { break }
+                if window >= model.cfg.max_seq && cache.len() >= model.cfg.max_seq { break }
                 let cur = [seq[seq.len() - 1]]
                 let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache, [])?
                 let vals = g.values(step_logits)?

@@ -237,10 +237,126 @@ pub fn unpack_safetensors(file: [u8]) -> Vec<NamedTensor> fails { torch.Error } 
     move out
 }
 
+priv fn transpose2(data: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0f32 for _ in 0..rows * cols]
+    for r in 0..rows {
+        for c in 0..cols { out[c * rows + r] = data[r * cols + c] }
+    }
+    move out
+}
+
+priv fn slice_rows(data: [f32], cols: u64, start: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for r in start..start + count {
+        for c in 0..cols { out.push(data[r * cols + c]) }
+    }
+    move out
+}
+
+priv fn gpt2_layer_index(name: str) -> Option<str> {
+    let parts = name.split(".")
+    if parts.len() >= 3 && parts[0] == "transformer" && parts[1] == "h" { .Some(parts[2].clone()) } else { .None }
+}
+
+priv fn is_gpt2_conv(name: str) -> bool {
+    name.contains("attn.c_attn.weight") || name.contains("attn.c_proj.weight")
+        || name.contains("mlp.c_fc.weight") || name.contains("mlp.c_proj.weight")
+}
+
+/// Turns Hugging Face tensors into this package's names, splitting GPT-2 fused `c_attn` and transposing Conv1D weights.
+pub fn expand_hf_tensors(tensors: [NamedTensor]) -> Vec<NamedTensor> fails { torch.Error } {
+    let out: Vec<NamedTensor> = []
+    for t in tensors {
+        if t.name.contains("attn.c_attn.weight") {
+            if t.shape.len() != 2 { fail torch.Error.BadFile { reason: "c_attn shape" } }
+            let data = t.data.clone()
+            let rows = t.shape[0]
+            let cols = t.shape[1]
+            // Conv1D stores [in, 3*in]; Linear layout is [3*in, in].
+            if cols == 3 * rows {
+                data = transpose2(t.data, rows, cols)
+                rows = t.shape[1]
+                cols = t.shape[0]
+            }
+            if rows % 3 != 0 { fail torch.Error.BadFile { reason: "c_attn width" } }
+            let width = rows / 3
+            let .Some(layer) = gpt2_layer_index(t.name) else { fail torch.Error.BadFile { reason: "c_attn name" } }
+            out.push(NamedTensor { name: "layers.$layer.attn.wq.weight", shape: [width, cols], data: slice_rows(data, cols, 0, width) })
+            out.push(NamedTensor { name: "layers.$layer.attn.wk.weight", shape: [width, cols], data: slice_rows(data, cols, width, width) })
+            out.push(NamedTensor { name: "layers.$layer.attn.wv.weight", shape: [width, cols], data: slice_rows(data, cols, 2 * width, width) })
+            continue
+        }
+        if t.name.ends_with(".bias") || t.name.ends_with("attn.bias") || t.name.contains("attn.masked_bias") {
+            continue
+        }
+        let data = t.data.clone()
+        let shape = t.shape.clone()
+        if is_gpt2_conv(t.name) && t.shape.len() == 2 {
+            data = transpose2(t.data, t.shape[0], t.shape[1])
+            shape = [t.shape[1], t.shape[0]]
+        }
+        let mapped = hf_to_local_name(t.name)
+        if mapped == t.name {
+            if t.name.contains("mlp.c_fc.weight") {
+                let .Some(layer) = gpt2_layer_index(t.name) else { fail torch.Error.BadFile { reason: "c_fc name" } }
+                mapped = "layers.$layer.ffn.w_up.weight"
+            } else if t.name.contains("mlp.c_proj.weight") {
+                let .Some(layer) = gpt2_layer_index(t.name) else { fail torch.Error.BadFile { reason: "mlp c_proj name" } }
+                mapped = "layers.$layer.ffn.w_down.weight"
+            } else if t.name.contains("attn.c_proj.weight") {
+                let .Some(layer) = gpt2_layer_index(t.name) else { fail torch.Error.BadFile { reason: "attn c_proj name" } }
+                mapped = "layers.$layer.attn.wo.weight"
+            }
+        }
+        out.push(NamedTensor { name: mapped, shape: move shape, data: move data })
+    }
+    move out
+}
+
+pub struct ShardRef {
+    pub tensor: str,
+    pub file: str,
+}
+
+/// Reads `weight_map` from a Hugging Face `model.safetensors.index.json` blob.
+pub fn parse_shard_index(text: str) -> Vec<ShardRef> fails { torch.Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadFile { reason: "shard index" } }
+    let root = doc.root()
+    let .Some(map) = root.get("weight_map") else { fail torch.Error.BadFile { reason: "weight_map" } }
+    if !map.is_object() { fail torch.Error.BadFile { reason: "weight_map" } }
+    let out: Vec<ShardRef> = []
+    let it = map.fields()
+    while it.next(map) is .Some(e) {
+        let .Some(file) = e.value.as_str() else { fail torch.Error.BadFile { reason: "weight_map" } }
+        out.push(ShardRef { tensor: e.key_str().clone(), file: file.clone() })
+    }
+    if out.len() == 0 { fail torch.Error.BadFile { reason: "weight_map" } }
+    move out
+}
+
+/// Loads every shard named by the index. `shards` pairs each file name with its bytes.
+pub fn unpack_sharded(index_json: str, shards: [(str, Vec<u8>)]) -> Vec<NamedTensor> fails { torch.Error } {
+    let refs = parse_shard_index(index_json)?
+    let loaded: Vec<NamedTensor> = []
+    for shard in shards {
+        for t in unpack_safetensors(shard.1.clone())? { loaded.push(t.clone()) }
+    }
+    let out: Vec<NamedTensor> = []
+    for r in refs {
+        let found = false
+        for t in loaded {
+            if t.name == r.tensor { out.push(t.clone()); found = true }
+        }
+        if !found { fail torch.Error.BadFile { reason: "missing tensor ${r.tensor}" } }
+    }
+    move out
+}
+
 /// Assigns tensors onto the graph. `hf_names` remaps Hugging Face names first.
 pub fn load_named_tensors(mut g: torch.Graph, tensors: [NamedTensor], hf_names: bool = false, strict: bool = true) -> u64 fails { torch.Error } {
+    let expanded = if hf_names { expand_hf_tensors(tensors)? } else { tensors.to_vec() }
     let loaded: u64 = 0
-    for t in tensors {
+    for t in expanded {
         let local = if hf_names { hf_to_local_name(t.name) } else { t.name.clone() }
         let found = false
         for name in g.names() { if name == local { found = true } }
@@ -280,6 +396,10 @@ pub fn load_checkpoint_bytes(mut g: torch.Graph, file: [u8], hf_names: bool = fa
     load_named_tensors(mut g, unpack_safetensors(file)?, true, strict)?
 }
 
+pub fn load_sharded_bytes(mut g: torch.Graph, index_json: str, shards: [(str, Vec<u8>)], hf_names: bool = true, strict: bool = true) -> u64 fails { torch.Error } {
+    load_named_tensors(mut g, unpack_sharded(index_json, shards)?, hf_names, strict)?
+}
+
 pub fn save_checkpoint(g: torch.Graph, path: str) needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
     std.sys.Fs.write(path, save_checkpoint_bytes(g))?
 }
@@ -295,4 +415,23 @@ pub fn save_config(cfg: LlmConfig, path: str) needs { std.sys.Fs } fails { std.s
 pub fn load_config(path: str) -> LlmConfig needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
     let text = std.text.from_utf8(std.sys.Fs.read(path)?) ?? ""
     LlmConfig.load_json(text)?
+}
+
+fn join_dir(dir: str, name: str) -> str {
+    if dir.len() == 0 { return name.clone() }
+    if dir.ends_with("/") || dir.ends_with("\\") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Loads a directory that holds `model.safetensors.index.json` and its shard files.
+pub fn load_sharded_checkpoint(mut g: torch.Graph, dir: str, hf_names: bool = true, strict: bool = true) -> u64 needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    let index_path = join_dir(dir, "model.safetensors.index.json")
+    let index = std.text.from_utf8(std.sys.Fs.read(index_path)?) ?? ""
+    let refs = parse_shard_index(index)?
+    let shards: Vec<(str, Vec<u8>)> = []
+    for r in refs {
+        let seen = false
+        for s in shards { if s.0 == r.file { seen = true } }
+        if !seen { shards.push((r.file.clone(), std.sys.Fs.read(join_dir(dir, r.file))?)) }
+    }
+    load_sharded_bytes(mut g, index, shards, hf_names, strict)?
 }
