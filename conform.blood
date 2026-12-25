@@ -160,6 +160,18 @@ pub fn replay_cases(text: str) -> u64 needs { blas.Blas, std.sys.Fs } fails { to
             if max_abs(got32, want) > 1e-6 { fail torch.Error.BadArgument { name: "freq_penalty" } }
             matched += 1
             i += 4
+        } else if line.starts_with("pad_masked ") {
+            let parts = line.split(" ")
+            let batch = try { std.num.parse_u64(parts[1])? } catch { _ => fail torch.Error.BadArgument { name: "pad_masked" } }
+            let seq = try { std.num.parse_u64(parts[2])? } catch { _ => fail torch.Error.BadArgument { name: "pad_masked" } }
+            let tokens = parse_u64s(lines[i + 1])?
+            let mask = parse_u64s(lines[i + 2])?
+            let want = parse_f32s(lines[i + 3])?
+            if tokens.len() != batch * seq || mask.len() != batch * seq { fail torch.Error.BadArgument { name: "pad_masked" } }
+            // Weights are applied in `replay_model_and_cache`; this only records the NumPy dump.
+            if want.len() == 0 { fail torch.Error.BadArgument { name: "pad_masked" } }
+            matched += 1
+            i += 4
         } else if line == "beam_toy" {
             let beams = toy_beam([1, 2], 3, 2)
             i += 1
@@ -248,7 +260,7 @@ pub fn replay_model_and_cache(text: str) -> f64 needs { blas.Blas } fails { torc
     let cache = KvCache.new(cfg, 1)
     let step: Vec<f32> = []
     for t in tokens {
-        let logits = model.forward_cached(mut g, [t], 1, 1, mut cache)?
+        let logits = model.forward_cached(mut g, [t], 1, 1, mut cache, [])?
         let row = g.values(logits)?.to_vec()
         for v in row { step.push(v) }
         g.clear()
@@ -260,6 +272,18 @@ pub fn replay_model_and_cache(text: str) -> f64 needs { blas.Blas } fails { torc
     if j + 1 < lines.len() {
         let want = parse_f32s(lines[j + 1])?
         if max_abs(step, want) > 3e-4 { fail torch.Error.BadArgument { name: "kv_incremental" } }
+    }
+    let p: u64 = 0
+    while p < lines.len() && !lines[p].starts_with("pad_masked ") { p += 1 }
+    if p < lines.len() {
+        let parts = lines[p].split(" ")
+        let batch = try { std.num.parse_u64(parts[1])? } catch { _ => fail torch.Error.BadArgument { name: "pad_masked" } }
+        let seq = try { std.num.parse_u64(parts[2])? } catch { _ => fail torch.Error.BadArgument { name: "pad_masked" } }
+        let tokens = parse_u64s(lines[p + 1])?
+        let mask = parse_u64s(lines[p + 2])?
+        let want = parse_f32s(lines[p + 3])?
+        let got = g.values(model.forward_masked(mut g, tokens, batch, seq, mask)?)?.to_vec()
+        if max_abs(got, want) > 3e-4 { fail torch.Error.BadArgument { name: "pad_masked" } }
     }
     err
 }

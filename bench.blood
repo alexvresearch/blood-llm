@@ -68,9 +68,9 @@ pub fn main() needs { std.sys.Stdio } fails { torch.Error, blas.Error, std.sys.I
         for _ in 0u64..5 {
             let cache = KvCache.new(cfg, 1)
             let start = std.perf.now_ns()
-            let logits = model.forward_cached(mut g, tokens, 1, 32, mut cache)?
+            let logits = model.forward_cached(mut g, tokens, 1, 32, mut cache, [])?
             for t in 0u64..8 {
-                let _ = model.forward_cached(mut g, [t], 1, 1, mut cache)?
+                let _ = model.forward_cached(mut g, [t], 1, 1, mut cache, [])?
             }
             let vals = g.values(logits)?
             cache_check = vals[0].to_f64()

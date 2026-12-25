@@ -2,16 +2,17 @@
 
 Decoder-only language-model building blocks on [`torch`](https://github.com/alexvresearch/blood-torch):
 
-- byte-level BPE: train, word-split train, encode/decode, pad batches, save/load, GPT-2 `tokenizer.json` merges, BOS/EOS/PAD/UNK
+- byte-level BPE: train, word-split train, encode/decode, pad batches, save/load, Hugging Face `tokenizer.json` vocab/merges/added tokens, BOS/EOS/PAD/UNK
 - RoPE with interleaved or half-split pairs, position offset, linear scale and NTK base scaling
 - RMSNorm, SwiGLU, grouped-query / multi-query / multi-head attention
-- KV cache for incremental decoding
+- causal padding masks for ragged batches, including the cached path
+- KV cache with preallocated buffers, pad keys and an optional sliding window
 - greedy, temperature, top-k, top-p, min-p, typical and top-k+top-p sampling
 - repetition, frequency and presence penalties, logit bias, EOS, `min_new` and stop sequences
 - beam search with optional KV cache and length penalty
 - next-token loss (optional ignore index), perplexity, tied embeddings, weight snapshots
 - sliding-window AdamW training, warmup-cosine learning rates, gradient clipping, finite-difference checks
-- safetensors round-trip through `torch`
+- config JSON, native safetensors checkpoints, Hugging Face Llama-style name maps, and F16/BF16/F64 tensor reads
 
 Depends on `torch` and `blas`. MIT license is in `LICENSE`.
 
@@ -41,8 +42,9 @@ Timings from one WSL Debian run are in `BENCH.md`. They are measurements, not a 
 
 ## Gaps
 
-- no GPU, no paged or multi-user serving cache, no padding mask for ragged batches
-- `tokenizer.json` load reads this package's merge list, not a full Hugging Face tokenizer
-- no pretrained checkpoint importer beyond `torch` safetensors
+- no GPU, no paged or multi-user serving cache
+- `tokenizer.json` load reads vocab, merges and added tokens; it does not run a full Hugging Face normalizer / pre-tokenizer pipeline
+- checkpoint load remaps common Llama names and reads F16/BF16/F32/F64; fused GPT-2 `c_attn` tensors and sharded indexes are not imported
+- the sliding window still uses the RoPE table, so absolute positions cannot pass `max_seq`
 - the trainer is a single-process next-token loop, not distributed training
 - the reference is NumPy, not PyTorch: this machine has no PyTorch install

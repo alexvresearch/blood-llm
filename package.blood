@@ -3,6 +3,6 @@
 /// KV cache, beam search, perplexity and autoregressive sampling.
 Package {
     name: "llm"
-    version: "0.3.0"
+    version: "0.4.0"
     deps: [Dep { name: "torch" }, Dep { name: "blas", source: .Blood }]
 }

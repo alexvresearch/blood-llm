@@ -1,0 +1,298 @@
+/// Config JSON and safetensors checkpoints, including Hugging Face decoder name maps.
+namespace llm
+
+priv fn json_escape(s: str) -> str {
+    let t = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    move t
+}
+
+priv fn quoted(s: str) -> str { "\"${json_escape(s)}\"" }
+
+/// Serialises `LlmConfig` as a small JSON object.
+pub fn LlmConfig.save_json(cfg: LlmConfig) -> str {
+    let layout = if cfg.rope_layout is .Half { "half" } else { "interleaved" }
+    "{\"vocab_size\":${cfg.vocab_size},\"d_model\":${cfg.d_model},\"n_heads\":${cfg.n_heads},\"n_kv_heads\":${cfg.n_kv_heads},\"n_layers\":${cfg.n_layers},\"hidden_dim\":${cfg.hidden_dim},\"max_seq\":${cfg.max_seq},\"eps\":${cfg.eps},\"rope_base\":${cfg.rope_base},\"rope_scale\":${cfg.rope_scale},\"rope_ntk\":${cfg.rope_ntk},\"rope_layout\":\"$layout\",\"tie_weights\":${cfg.tie_weights}}"
+}
+
+priv fn json_u64_field(obj: std.json.DocNode, key: str) -> u64 fails { torch.Error } {
+    let .Some(n) = obj.get(key) else { fail torch.Error.BadArgument { name: key.clone() } }
+    if n.as_u64() is .Some(v) { return v }
+    if n.as_i64() is .Some(v) && v >= 0 { return v.to_u64() }
+    fail torch.Error.BadArgument { name: key.clone() }
+}
+
+priv fn json_f64_field(obj: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    if obj.get(key) is .Some(n) {
+        if n.as_f64() is .Some(v) { return v }
+        if n.as_u64() is .Some(v) { return v.to_f64() }
+        if n.as_i64() is .Some(v) { return v.to_f64() }
+    }
+    fallback
+}
+
+priv fn first_u64(root: std.json.DocNode, keys: [str]) -> u64 fails { torch.Error } {
+    for key in keys {
+        if root.get(key) is .Some(_) { return json_u64_field(root, key)? }
+    }
+    fail torch.Error.BadArgument { name: keys[0].clone() }
+}
+
+/// Loads `LlmConfig` from JSON written by `save_json` or a Hugging Face `config.json`.
+pub fn LlmConfig.load_json(text: str) -> LlmConfig fails { torch.Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadArgument { name: "config" } }
+    let root = doc.root()
+    if !root.is_object() { fail torch.Error.BadArgument { name: "config" } }
+    let vocab = first_u64(root, ["vocab_size"])?
+    let d_model = first_u64(root, ["d_model", "hidden_size", "n_embd"])?
+    let n_heads = first_u64(root, ["n_heads", "num_attention_heads", "n_head"])?
+    let n_kv = if root.get("n_kv_heads") is .Some(_) { json_u64_field(root, "n_kv_heads")? }
+        else if root.get("num_key_value_heads") is .Some(_) { json_u64_field(root, "num_key_value_heads")? }
+        else { n_heads }
+    let n_layers = first_u64(root, ["n_layers", "num_hidden_layers", "n_layer"])?
+    let hidden = if root.get("hidden_dim") is .Some(_) { json_u64_field(root, "hidden_dim")? }
+        else if root.get("intermediate_size") is .Some(_) { json_u64_field(root, "intermediate_size")? }
+        else { d_model * 4 }
+    let max_seq = if root.get("max_seq") is .Some(_) { json_u64_field(root, "max_seq")? }
+        else if root.get("max_position_embeddings") is .Some(_) { json_u64_field(root, "max_position_embeddings")? }
+        else if root.get("n_positions") is .Some(_) { json_u64_field(root, "n_positions")? }
+        else { 2048 }
+    let layout: RopeLayout = if root.get("rope_layout") is .Some(n) && n.as_str() is .Some(s) && s == "half" { .Half } else { .Interleaved }
+    let tie = if root.get("tie_weights") is .Some(n) { n.as_bool() ?? false }
+        else if root.get("tie_word_embeddings") is .Some(n) { n.as_bool() ?? false }
+        else { false }
+    LlmConfig {
+        vocab_size: vocab, d_model, n_heads, n_kv_heads: n_kv, n_layers, hidden_dim: hidden, max_seq,
+        eps: json_f64_field(root, "eps", json_f64_field(root, "rms_norm_eps", json_f64_field(root, "layer_norm_epsilon", 1e-6))),
+        rope_base: json_f64_field(root, "rope_base", json_f64_field(root, "rope_theta", 10000.0)),
+        rope_scale: json_f64_field(root, "rope_scale", 1.0),
+        rope_ntk: json_f64_field(root, "rope_ntk", 1.0),
+        rope_layout: layout,
+        tie_weights: tie,
+    }.validate()?
+}
+
+/// Maps a Hugging Face Llama/GPT-style tensor name onto this package's parameter name.
+pub fn hf_to_local_name(name: str) -> str {
+    if name == "model.embed_tokens.weight" || name == "transformer.wte.weight" { return "tok_embeddings.weight" }
+    if name == "model.norm.weight" || name == "transformer.ln_f.weight" || name == "model.norm" { return "norm" }
+    if name == "lm_head.weight" { return "lm_head.weight" }
+    let parts = name.split(".")
+    if parts.len() >= 4 && (parts[0] == "model" || parts[0] == "transformer") && (parts[1] == "layers" || parts[1] == "h") {
+        let i = parts[2]
+        if parts.len() >= 5 && (parts[3] == "self_attn" || parts[3] == "attn") {
+            if parts[4] == "q_proj" || parts[4] == "c_q" { return "layers.$i.attn.wq.weight" }
+            if parts[4] == "k_proj" || parts[4] == "c_k" { return "layers.$i.attn.wk.weight" }
+            if parts[4] == "v_proj" || parts[4] == "c_v" { return "layers.$i.attn.wv.weight" }
+            if parts[4] == "o_proj" || parts[4] == "c_proj" { return "layers.$i.attn.wo.weight" }
+        }
+        if parts.len() >= 5 && parts[3] == "mlp" {
+            if parts[4] == "gate_proj" || parts[4] == "w_gate" { return "layers.$i.ffn.w_gate.weight" }
+            if parts[4] == "up_proj" || parts[4] == "c_fc" { return "layers.$i.ffn.w_up.weight" }
+            if parts[4] == "down_proj" || parts[4] == "c_proj" { return "layers.$i.ffn.w_down.weight" }
+        }
+        if parts[3] == "input_layernorm" || parts[3] == "ln_1" { return "layers.$i.norm1" }
+        if parts[3] == "post_attention_layernorm" || parts[3] == "ln_2" { return "layers.$i.norm2" }
+    }
+    name.clone()
+}
+
+pub fn local_to_hf_name(name: str) -> str {
+    if name == "tok_embeddings.weight" { return "model.embed_tokens.weight" }
+    if name == "norm" { return "model.norm.weight" }
+    if name == "lm_head.weight" { return "lm_head.weight" }
+    let parts = name.split(".")
+    if parts.len() >= 3 && parts[0] == "layers" {
+        let i = parts[1]
+        if parts.len() >= 4 && parts[2] == "attn" {
+            if parts[3] == "wq" { return "model.layers.$i.self_attn.q_proj.weight" }
+            if parts[3] == "wk" { return "model.layers.$i.self_attn.k_proj.weight" }
+            if parts[3] == "wv" { return "model.layers.$i.self_attn.v_proj.weight" }
+            if parts[3] == "wo" { return "model.layers.$i.self_attn.o_proj.weight" }
+        }
+        if parts.len() >= 4 && parts[2] == "ffn" {
+            if parts[3] == "w_gate" { return "model.layers.$i.mlp.gate_proj.weight" }
+            if parts[3] == "w_up" { return "model.layers.$i.mlp.up_proj.weight" }
+            if parts[3] == "w_down" { return "model.layers.$i.mlp.down_proj.weight" }
+        }
+        if parts[2] == "norm1" { return "model.layers.$i.input_layernorm.weight" }
+        if parts[2] == "norm2" { return "model.layers.$i.post_attention_layernorm.weight" }
+    }
+    name.clone()
+}
+
+fn numel(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in shape { n = n * d }
+    n
+}
+
+/// Writes named F32 tensors as a safetensors file.
+pub fn pack_safetensors(names: [str], shapes: [Vec<u64>], tensors: [Vec<f32>]) -> Vec<u8> fails { torch.Error } {
+    if names.len() != shapes.len() || names.len() != tensors.len() { fail torch.Error.BadArgument { name: "safetensors" } }
+    let head = "{"
+    let offset: u64 = 0
+    for i in 0..names.len() {
+        if tensors[i].len() != numel(shapes[i]) { fail torch.Error.BadArgument { name: "safetensors" } }
+        let size = tensors[i].len() * 4
+        let end = offset + size
+        let dims = ""
+        for k in 0..shapes[i].len() { dims = if k == 0 { "${shapes[i][k]}" } else { "$dims,${shapes[i][k]}" } }
+        head = "$head${if i == 0 { "" } else { "," }}${quoted(names[i])}:{\"dtype\":\"F32\",\"shape\":[$dims],\"data_offsets\":[$offset,$end]}"
+        offset = end
+    }
+    head = "$head}"
+    while head.len() % 8 != 0 { head = "$head " }
+    let out: Vec<u8> = Vec.with_capacity<u8>(8 + head.len() + offset)
+    for k in 0u64..8 { out.push(((head.len() >> (8 * k)) & 255).to_u8()) }
+    for b in std.bytes.of_str(head) { out.push(b) }
+    for t in tensors {
+        for x in t {
+            let bits = x.to_bits()
+            for k in 0u64..4 { out.push(((bits >> (8 * k).to_u32()) & 255).to_u8()) }
+        }
+    }
+    move out
+}
+
+priv fn half_to_f32(bits: u64) -> f32 {
+    let sign = if bits >> 15 == 1 { -1.0 } else { 1.0 }
+    let e = (bits >> 10) & 31
+    let m = (bits & 1023).to_f64()
+    let v = if e == 31 { if m == 0.0 { sign * std.f64.INFINITY } else { std.f64.NAN } }
+        else if e == 0 { sign * m * (2.0f64).pow(-24.0) }
+        else { sign * (1.0 + m / 1024.0) * (2.0f64).pow(e.to_f64() - 15.0) }
+    v.to_f32()
+}
+
+priv fn decode_tensor(kind: str, b: [u8]) -> Vec<f32> fails { torch.Error } {
+    let w: u64 = if kind == "F64" { 8 } else if kind == "F32" { 4 } else if kind == "F16" || kind == "BF16" { 2 } else { fail torch.Error.BadFile { reason: "unsupported dtype" } }
+    if b.len() % w != 0 { fail torch.Error.BadFile { reason: "truncated tensor" } }
+    let out: Vec<f32> = Vec.with_capacity<f32>(b.len() / w)
+    for i in 0..b.len() / w {
+        let bits: u64 = 0
+        for k in 0..w { bits = bits | (b[i * w + k].to_u64() << (8 * k)) }
+        if w == 8 { out.push(std.f64.from_bits(bits).to_f32()) }
+        else if w == 4 { out.push(std.f32.from_bits(bits.to_u32())) }
+        else if kind == "BF16" { out.push(std.f32.from_bits(bits.to_u32() << 16)) }
+        else { out.push(half_to_f32(bits)) }
+    }
+    move out
+}
+
+pub struct NamedTensor {
+    pub name: str,
+    pub shape: Vec<u64>,
+    pub data: Vec<f32>,
+}
+
+priv fn whole_list(v: std.json.DocNode) -> Vec<u64> fails { torch.Error } {
+    if !v.is_array() { fail torch.Error.BadFile { reason: "expected a list" } }
+    let out: Vec<u64> = []
+    let it = v.elems()
+    while it.next(v) is .Some(x) {
+        if x.as_u64() is .Some(n) { out.push(n) }
+        else if x.as_i64() is .Some(n) && n >= 0 { out.push(n.to_u64()) }
+        else { fail torch.Error.BadFile { reason: "expected whole numbers" } }
+    }
+    move out
+}
+
+/// Reads every tensor from a safetensors blob, converting F16/BF16/F64 to F32.
+pub fn unpack_safetensors(file: [u8]) -> Vec<NamedTensor> fails { torch.Error } {
+    if file.len() < 8 { fail torch.Error.BadFile { reason: "not a safetensors file" } }
+    let size: u64 = 0
+    for k in 0u64..8 {
+        if k >= 4 && file[k] != 0 { fail torch.Error.BadFile { reason: "not a safetensors file" } }
+        if k < 4 { size = size | (file[k].to_u64() << (8 * k)) }
+    }
+    if size > file.len() - 8 { fail torch.Error.BadFile { reason: "not a safetensors file" } }
+    let text = std.text.from_utf8(file[8..8 + size].to_vec()) ?? ""
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadFile { reason: "header json" } }
+    let root = doc.root()
+    if !root.is_object() { fail torch.Error.BadFile { reason: "header json" } }
+    let body = file[8 + size..file.len()]
+    let out: Vec<NamedTensor> = []
+    let it = root.fields()
+    while it.next(root) is .Some(e) {
+        let name = e.key_str().clone()
+        if name == "__metadata__" { continue }
+        if !e.value.is_object() { fail torch.Error.BadFile { reason: "tensor" } }
+        let kind = ""
+        let shape: Vec<u64> = []
+        let start: u64 = 0
+        let end: u64 = 0
+        if e.value.get("dtype") is .Some(d) { kind = (d.as_str() ?? "").clone() }
+        if e.value.get("shape") is .Some(sh) { shape = whole_list(sh)? }
+        if e.value.get("data_offsets") is .Some(off) {
+            let span = whole_list(off)?
+            if span.len() != 2 { fail torch.Error.BadFile { reason: "offsets" } }
+            start = span[0]
+            end = span[1]
+        }
+        if start > end || end > body.len() { fail torch.Error.BadFile { reason: "offsets" } }
+        let data = decode_tensor(kind, body[start..end])?
+        if data.len() != numel(shape) { fail torch.Error.BadFile { reason: "tensor size" } }
+        out.push(NamedTensor { name: name.clone(), shape: move shape, data: move data })
+    }
+    move out
+}
+
+/// Assigns tensors onto the graph. `hf_names` remaps Hugging Face names first.
+pub fn load_named_tensors(mut g: torch.Graph, tensors: [NamedTensor], hf_names: bool = false, strict: bool = true) -> u64 fails { torch.Error } {
+    let loaded: u64 = 0
+    for t in tensors {
+        let local = if hf_names { hf_to_local_name(t.name) } else { t.name.clone() }
+        let found = false
+        for name in g.names() { if name == local { found = true } }
+        if !found {
+            if strict { fail torch.Error.BadFile { reason: "no parameter named $local" } }
+            continue
+        }
+        let param = g.named(local)?
+        let shape = g.shape(param)?.to_vec()
+        if shape != t.shape || t.data.len() != numel(shape) { fail torch.Error.Shape { left: move shape, right: t.shape.clone() } }
+        g.assign(param, t.data)?
+        loaded += 1
+    }
+    if strict && loaded != g.names().len() { fail torch.Error.BadFile { reason: "parameters are missing" } }
+    loaded
+}
+
+/// Native checkpoint bytes for the current graph.
+pub fn save_checkpoint_bytes(g: torch.Graph) -> Vec<u8> { g.state_dict() }
+
+/// Hugging Face-named checkpoint bytes for the current graph.
+pub fn save_hf_checkpoint_bytes(g: torch.Graph) -> Vec<u8> fails { torch.Error } {
+    let names: Vec<str> = []
+    let shapes: Vec<Vec<u64>> = []
+    let tensors: Vec<Vec<f32>> = []
+    for name in g.names() {
+        let t = g.named(name)?
+        names.push(local_to_hf_name(name))
+        shapes.push(g.shape(t)?.to_vec())
+        tensors.push(g.values(t)?.to_vec())
+    }
+    pack_safetensors(names, shapes, tensors)?
+}
+
+pub fn load_checkpoint_bytes(mut g: torch.Graph, file: [u8], hf_names: bool = false, strict: bool = true) -> u64 fails { torch.Error } {
+    if !hf_names { return g.load_state_dict(file, strict)? }
+    load_named_tensors(mut g, unpack_safetensors(file)?, true, strict)?
+}
+
+pub fn save_checkpoint(g: torch.Graph, path: str) needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    std.sys.Fs.write(path, save_checkpoint_bytes(g))?
+}
+
+pub fn load_checkpoint(mut g: torch.Graph, path: str, hf_names: bool = false, strict: bool = true) -> u64 needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    load_checkpoint_bytes(mut g, std.sys.Fs.read(path)?, hf_names, strict)?
+}
+
+pub fn save_config(cfg: LlmConfig, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(cfg.save_json()))?
+}
+
+pub fn load_config(path: str) -> LlmConfig needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    let text = std.text.from_utf8(std.sys.Fs.read(path)?) ?? ""
+    LlmConfig.load_json(text)?
+}

@@ -56,8 +56,33 @@ pub fn GroupedQueryAttention.new(mut g: torch.Graph, name: str, cfg: LlmConfig) 
     GroupedQueryAttention { wq: move wq, wk: move wk, wv: move wv, wo: move wo, n_heads: cfg.n_heads, n_kv_heads: cfg.n_kv_heads, head_dim }
 }
 
+/// Builds a `[batch, 1, seq, seq]` mask: causal, and `-inf` on padded key positions.
+/// `mask[b * seq + t] == 0` marks a pad token. Rows with no visible key keep the diagonal so softmax stays defined.
+pub fn causal_pad_mask(mut g: torch.Graph, batch: u64, seq: u64, mask: [u64]) -> torch.Tensor fails { torch.Error } {
+    if mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
+    let v: Vec<f32> = Vec.with_capacity<f32>(batch * seq * seq)
+    for b in 0..batch {
+        for i in 0..seq {
+            let visible: u64 = 0
+            for j in 0..seq {
+                let keep = j <= i && mask[b * seq + j] != 0
+                if keep { visible += 1 }
+                v.push(if keep { 0.0f32 } else { -std.f32.INFINITY })
+            }
+            if visible == 0 { v[v.len() - seq + i] = 0.0f32 }
+        }
+    }
+    g.tensor(v, [batch, 1, seq, seq])?
+}
+
+/// `1` for real tokens and `0` for `pad_id`.
+pub fn attention_mask_from_pad(tokens: [u64], pad_id: u64) -> Vec<u64> {
+    [if t == pad_id { 0 } else { 1 } for t in tokens]
+}
+
 pub fn GroupedQueryAttention.forward(
     a: GroupedQueryAttention, mut g: torch.Graph, x: torch.Tensor, rope: RopeTable,
+    mask: Option<torch.Tensor> = .None,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let dims = g.shape(x)?.to_vec()
     if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
@@ -80,8 +105,8 @@ pub fn GroupedQueryAttention.forward(
     let scale = 1.0 / hd.to_f64().sqrt()
     let kt = g.transpose(k, 2, 3)?
     let scores = g.mul_scalar(g.matmul(q, kt)?, scale)?
-    let mask = g.causal_mask(seq)?
-    let masked = g.add(scores, mask)?
+    let attn_mask = if mask is .Some(m) { m } else { g.causal_mask(seq)? }
+    let masked = g.add(scores, attn_mask)?
     let probs = g.softmax(masked, -1)?
     let ctx = g.matmul(probs, v)?
     let merged = g.transpose(ctx, 1, 2)?
@@ -122,9 +147,9 @@ pub fn DecoderBlock.new(mut g: torch.Graph, name: str, cfg: LlmConfig) -> Decode
     let ffn = SwiGLU.new(mut g, "$name.ffn", cfg.d_model, cfg.hidden_dim)?
     DecoderBlock { norm1, attn: move attn, norm2, ffn: move ffn, eps: cfg.eps }
 }
-pub fn DecoderBlock.forward(b: DecoderBlock, mut g: torch.Graph, x: torch.Tensor, rope: RopeTable) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+pub fn DecoderBlock.forward(b: DecoderBlock, mut g: torch.Graph, x: torch.Tensor, rope: RopeTable, mask: Option<torch.Tensor> = .None) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let h = g.rms_norm(x, 1, .Some(b.norm1), b.eps)?
-    let a = b.attn.forward(mut g, h, rope)?
+    let a = b.attn.forward(mut g, h, rope, mask)?
     let y = g.add(x, a)?
     let h2 = g.rms_norm(y, 1, .Some(b.norm2), b.eps)?
     let f = b.ffn.forward(mut g, h2)?
@@ -171,11 +196,20 @@ pub fn LlmModel.project_logits(m: LlmModel, mut g: torch.Graph, h: torch.Tensor)
 
 /// Hidden states after the final RMSNorm, shape `[batch, seq, d_model]`.
 pub fn LlmModel.hidden(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    m.hidden_masked(mut g, tokens, batch, seq, [])?
+}
+
+/// Hidden states with an optional `[batch, seq]` keep-mask (`1` keep, `0` pad). Empty mask means every token is real.
+pub fn LlmModel.hidden_masked(
+    m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, mask: [u64],
+) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     if seq == 0 || seq > m.cfg.max_seq { fail torch.Error.BadArgument { name: "seq" } }
     if tokens.len() != batch * seq { fail torch.Error.BadArgument { name: "tokens" } }
+    if mask.len() != 0 && mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
     for id in tokens { if id >= m.cfg.vocab_size { fail torch.Error.BadArgument { name: "tokens" } } }
     let x = m.embed.forward(mut g, tokens, [batch, seq])?
-    for b in m.blocks { x = b.forward(mut g, x, m.rope)? }
+    let attn_mask: Option<torch.Tensor> = if mask.len() == 0 { .None } else { .Some(causal_pad_mask(mut g, batch, seq, mask)?) }
+    for b in m.blocks { x = b.forward(mut g, x, m.rope, attn_mask)? }
     g.rms_norm(x, 1, .Some(m.final_norm), m.cfg.eps)?
 }
 
@@ -185,15 +219,38 @@ pub fn LlmModel.forward(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u
     m.project_logits(mut g, h)?
 }
 
+/// Forward pass for a ragged batch. `mask` is `[batch, seq]` with `1` for real tokens and `0` for pads.
+pub fn LlmModel.forward_masked(
+    m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, mask: [u64],
+) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
+    let h = m.hidden_masked(mut g, tokens, batch, seq, mask)?
+    m.project_logits(mut g, h)?
+}
+
 /// Mean next-token cross-entropy loss across a flattened batch of `(tokens, targets)`.
 pub fn LlmModel.loss(
     m: LlmModel, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64,
     ignore_index: Option<u64> = .None,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
-    let logits = m.forward(mut g, tokens, batch, seq)?
+    m.loss_masked(mut g, tokens, targets, batch, seq, [], ignore_index)?
+}
+
+/// Next-token loss for a ragged batch. Positions with `mask == 0` are ignored.
+/// When `ignore_index` is unset, ignored targets are rewritten to `vocab_size`.
+pub fn LlmModel.loss_masked(
+    m: LlmModel, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64,
+    mask: [u64], ignore_index: Option<u64> = .None,
+) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
+    if mask.len() != 0 && mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
+    let logits = if mask.len() == 0 { m.forward(mut g, tokens, batch, seq)? } else { m.forward_masked(mut g, tokens, batch, seq, mask)? }
     let flat = g.reshape(logits, [(batch * seq).to_i64(), m.cfg.vocab_size.to_i64()])?
-    g.cross_entropy(flat, targets, .None, ignore_index)?
+    if mask.len() == 0 { return g.cross_entropy(flat, targets, .None, ignore_index)? }
+    let ign = if ignore_index is .Some(v) { v } else { m.cfg.vocab_size }
+    let used: Vec<u64> = [if mask[i] == 0 { ign } else { targets[i] } for i in 0..targets.len()]
+    g.cross_entropy(flat, used, .None, .Some(ign))?
 }
 
 /// Evaluates model perplexity `exp(cross_entropy_loss)`.

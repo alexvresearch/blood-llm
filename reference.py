@@ -228,7 +228,7 @@ def softmax(x, axis=-1):
     return f32(e / np.sum(e, axis=axis, keepdims=True))
 
 
-def gqa_forward(x, wq, wk, wv, wo, n_heads, n_kv_heads, rope_cos, rope_sin, pos_offset=0, cache=None):
+def gqa_forward(x, wq, wk, wv, wo, n_heads, n_kv_heads, rope_cos, rope_sin, pos_offset=0, cache=None, key_mask=None):
     # x: [B, S, D]
     x = f32(x)
     b, s, d = x.shape
@@ -261,23 +261,39 @@ def gqa_forward(x, wq, wk, wv, wo, n_heads, n_kv_heads, rope_cos, rope_sin, pos_
     scores = f32(np.matmul(q, np.swapaxes(k_rep, -1, -2)) * scale)
     total = scores.shape[-1]
     q_len = scores.shape[-2]
-    mask = np.zeros((q_len, total), dtype=np.float32)
-    for i in range(q_len):
-        qpos = old_len + i
-        for j in range(total):
-            if j > qpos:
-                mask[i, j] = -np.inf
+    mask = np.zeros((b, 1, q_len, total), dtype=np.float32)
+    for bi in range(b):
+        for i in range(q_len):
+            qpos = old_len + i
+            visible = 0
+            for j in range(total):
+                keep = j <= qpos
+                if key_mask is not None and key_mask[bi, j] == 0:
+                    keep = False
+                if keep:
+                    visible += 1
+                    mask[bi, 0, i, j] = 0.0
+                else:
+                    mask[bi, 0, i, j] = -np.inf
+            if visible == 0:
+                mask[bi, 0, i, min(qpos, total - 1)] = 0.0
     probs = softmax(scores + mask, axis=-1)
     ctx = np.matmul(probs, v_rep)
     merged = ctx.transpose(0, 2, 1, 3).reshape(b, s, n_heads * hd)
     return linear(merged, wo), cache_out
 
 
-def decoder_forward(tokens, weights, cfg, cache=None):
+def decoder_forward(tokens, weights, cfg, cache=None, batch_tokens=None, key_mask=None):
     vocab, d_model, n_heads, n_kv, n_layers, hidden, max_seq = cfg
     hd = d_model // n_heads
     cos, sin = rope_tables(hd, max_seq)
-    x = f32(weights["tok_embeddings.weight"][tokens]).reshape(1, len(tokens), d_model)
+    if batch_tokens is None:
+        x = f32(weights["tok_embeddings.weight"][tokens]).reshape(1, len(tokens), d_model)
+        mask_arr = None if key_mask is None else np.asarray(key_mask, dtype=np.int64).reshape(1, -1)
+    else:
+        rows = np.asarray(batch_tokens, dtype=np.int64)
+        x = f32(weights["tok_embeddings.weight"][rows])
+        mask_arr = None if key_mask is None else np.asarray(key_mask, dtype=np.int64).reshape(rows.shape)
     pos = 0 if cache is None else cache[0][2]
     new_cache = [] if cache is not None else None
     for layer in range(n_layers):
@@ -295,6 +311,7 @@ def decoder_forward(tokens, weights, cfg, cache=None):
             sin,
             pos,
             layer_cache,
+            mask_arr,
         )
         if new_cache is not None:
             new_cache.append(updated)
@@ -463,6 +480,14 @@ def emit_cases():
     lines.append("beam_toy")
     for seq, score in beams:
         lines.append(" ".join(str(t) for t in seq) + " | " + repr(float(score)))
+
+    pad_tokens = [[1, 4, 2, 7], [0, 4, 2, 7]]
+    pad_mask = [[1, 1, 1, 1], [0, 1, 1, 1]]
+    pad_logits, _ = decoder_forward(None, weights, cfg, batch_tokens=pad_tokens, key_mask=pad_mask)
+    lines.append("pad_masked 2 4")
+    lines.append(" ".join(str(t) for row in pad_tokens for t in row))
+    lines.append(" ".join(str(t) for row in pad_mask for t in row))
+    lines.append(fmt(pad_logits))
     return "\n".join(lines) + "\n"
 
 

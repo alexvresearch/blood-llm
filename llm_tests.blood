@@ -88,9 +88,9 @@ test "KV-cached forward and generate match full recompute exactly" {
         let prompt: [u64] = [1, 4, 2]
         let full_logits = g.values(model.forward(mut g, prompt, 1, 3)?)?.to_vec()
         let cache = KvCache.new(cfg, 1)
-        let p_logits = g.values(model.forward_cached(mut g, [1, 4], 1, 2, mut cache)?)?.to_vec()
+        let p_logits = g.values(model.forward_cached(mut g, [1, 4], 1, 2, mut cache, [])?)?.to_vec()
         assert cache.len() == 2
-        let s_logits = g.values(model.forward_cached(mut g, [2], 1, 1, mut cache)?)?.to_vec()
+        let s_logits = g.values(model.forward_cached(mut g, [2], 1, 1, mut cache, [])?)?.to_vec()
         assert cache.len() == 3
         let v = cfg.vocab_size
         for j in 0..v {
@@ -193,11 +193,11 @@ test "KV cache clear, overflow and cached beam search agree with full recompute"
         let cfg = LlmConfig { vocab_size: 12, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 2, hidden_dim: 16, max_seq: 12 }
         let model = LlmModel.new(mut g, cfg)?
         let cache = KvCache.new(cfg, 1)
-        let _ = model.forward_cached(mut g, [1, 4, 2], 1, 3, mut cache)?
+        let _ = model.forward_cached(mut g, [1, 4, 2], 1, 3, mut cache, [])?
         assert cache.len() == 3
         cache.clear()
         assert cache.len() == 0
-        let overflow = try { model.forward_cached(mut g, [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4], 1, 13, mut cache)?; false } catch { torch.Error.BadArgument { .. } => true, _ => false }
+        let overflow = try { model.forward_cached(mut g, [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4], 1, 13, mut cache, [])?; false } catch { torch.Error.BadArgument { .. } => true, _ => false }
         assert overflow
         let prompt: [u64] = [1, 4, 2]
         let full = beam_search(mut g, model, prompt, 3, 2)?
@@ -300,7 +300,7 @@ test "causal attention, batch rows, invalid configs and half-RoPE tensors stay c
         let cache = KvCache.new(half_cfg, 1)
         let step: Vec<f32> = []
         for t in [1u64, 4, 2] {
-            let logits = half_model.forward_cached(mut g2, [t], 1, 1, mut cache)?
+            let logits = half_model.forward_cached(mut g2, [t], 1, 1, mut cache, [])?
             for v0 in g2.values(logits)? { step.push(v0) }
             g2.clear()
         }
@@ -382,5 +382,153 @@ test "generation stops on EOS, min_new and a stop sequence, including the cached
         let beams = beam_search(mut g, model, [0], 4, 2, 0.0, .Some(2))?
         assert beams.len() >= 1
         assert beams[0].0[beams[0].0.len() - 1] == 2 || beams[0].0.len() == 5
+    }
+}
+
+test "ragged pad masks hide left pads and match a single masked row" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(19)
+        let cfg = LlmConfig { vocab_size: 12, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 2, hidden_dim: 16, max_seq: 12 }
+        let model = LlmModel.new(mut g, cfg)?
+        let tokens: [u64] = [1, 4, 2, 7, 0, 4, 2, 7]
+        let mask: [u64] = [1, 1, 1, 1, 0, 1, 1, 1]
+        let batched = g.values(model.forward_masked(mut g, tokens, 2, 4, mask)?)?.to_vec()
+        let row1 = g.values(model.forward_masked(mut g, [0, 4, 2, 7], 1, 4, [0, 1, 1, 1])?)?.to_vec()
+        let v = cfg.vocab_size
+        for i in 0..4 * v { assert (batched[4 * v + i] - row1[i]).abs() < 1e-5f32 }
+        let unmasked = g.values(model.forward(mut g, [0, 4, 2, 7], 1, 4)?)?.to_vec()
+        let moved = false
+        for i in v..2 * v { if (row1[i] - unmasked[i]).abs() > 1e-5f32 { moved = true } }
+        assert moved
+        let trail = g.values(model.forward(mut g, [1, 4, 2], 1, 3)?)?.to_vec()
+        let trail_pad = g.values(model.forward_masked(mut g, [1, 4, 2, 0], 1, 4, [1, 1, 1, 0])?)?.to_vec()
+        for i in 0..3 * v { assert (trail[i] - trail_pad[i]).abs() < 1e-5f32 }
+        let loss = model.loss_masked(mut g, tokens, [4, 2, 7, 1, 4, 2, 7, 1], 2, 4, mask)?
+        assert g.item(loss)? > 0.0
+        let from_pad = attention_mask_from_pad(tokens, 0)
+        assert from_pad == mask
+    }
+}
+
+test "tokenizer.json loads string merges, pair merges and added specials" {
+    let corpus = "banana bandana banana bandana banana bandana"
+    let words = BpeTokenizer.train_words(corpus, 270)
+    let json = words.save_json()
+    let from_json = BpeTokenizer.load_json(json)?
+    assert from_json.encode(corpus) == words.encode(corpus)
+    let enc = gpt2_byte_encoder()
+    let hf = "{\"added_tokens\":[{\"id\":257,\"content\":\"<pad>\",\"special\":true}],\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"vocab\":{"
+    for b in 0u64..256 {
+        if b > 0 { hf.push(",") }
+        let piece = gpt2_codepoint_for_test(enc[b])
+        hf.push("\"$piece\":$b")
+    }
+    hf.push(",\"ab\":256,\"<unk>\":258},\"merges\":[\"a b\"]}}")
+    let tok = BpeTokenizer.load_json(hf)?
+    assert tok.encode("ab") == [256]
+    assert tok.encode("<pad>") == [257]
+    assert tok.special.pad is .Some(257)
+    assert tok.special.unk is .Some(258)
+    let pair = "{\"model\":{\"vocab\":{"
+    for b in 0u64..256 {
+        if b > 0 { pair.push(",") }
+        let piece = gpt2_codepoint_for_test(enc[b])
+        pair.push("\"$piece\":$b")
+    }
+    pair.push(",\"ab\":256},\"merges\":[[\"a\",\"b\"]]}}")
+    let tok2 = BpeTokenizer.load_json(pair)?
+    assert tok2.encode("ab") == [256]
+}
+
+priv fn gpt2_codepoint_for_test(cp: u32) -> str {
+    if cp == 34 { return "\\\"" }
+    if cp == 92 { return "\\\\" }
+    let raw: Vec<u8> = []
+    if cp < 128 { raw.push(cp.to_u8()) }
+    else if cp < 2048 {
+        raw.push((192 | (cp >> 6)).to_u8())
+        raw.push((128 | (cp & 63)).to_u8())
+    } else {
+        raw.push((224 | (cp >> 12)).to_u8())
+        raw.push((128 | ((cp >> 6) & 63)).to_u8())
+        raw.push((128 | (cp & 63)).to_u8())
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+test "KV cache keeps a sliding window, preallocated capacity and pad keys" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(19)
+        let cfg = LlmConfig { vocab_size: 12, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 2, hidden_dim: 16, max_seq: 12 }
+        let model = LlmModel.new(mut g, cfg)?
+        let cache = KvCache.new(cfg, 1)
+        assert cache.capacity_elems() > 0
+        assert cache.layers[0].k.len() == cache.capacity_elems() / (2 * cfg.n_layers)
+        let _ = model.forward_cached(mut g, [1, 4, 2], 1, 3, mut cache, [])?
+        assert cache.len() == 3
+        let win = KvCache.new(cfg, 1, 4)
+        let _ = model.forward_cached(mut g, [1, 2, 3], 1, 3, mut win, [])?
+        let _ = model.forward_cached(mut g, [4, 5], 1, 2, mut win, [])?
+        assert win.len() == 4
+        assert win.dropped == 1
+        let padded = KvCache.new(cfg, 2)
+        let logits = model.forward_cached(mut g, [1, 4, 0, 4], 2, 2, mut padded, [1, 1, 0, 1])?
+        assert g.shape(logits)? == [2, 2, 12]
+        assert padded.pad[cfg.max_seq] == 0
+        let overflow = try { let full = KvCache.new(cfg, 1); model.forward_cached(mut g, [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4], 1, 13, mut full, [])?; false } catch { torch.Error.BadArgument { .. } => true, _ => false }
+        assert overflow
+    }
+}
+
+test "config JSON, native checkpoints, Hugging Face names and F16 tensors round-trip" {
+    provide { blas.Ref, std.sys.Host } {
+        let cfg = LlmConfig { vocab_size: 10, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8, rope_layout: .Half, tie_weights: true }
+        let loaded_cfg = LlmConfig.load_json(cfg.save_json())?
+        assert loaded_cfg.vocab_size == 10 && loaded_cfg.n_kv_heads == 1 && loaded_cfg.tie_weights
+        assert loaded_cfg.rope_layout is .Half
+        let hf_cfg = LlmConfig.load_json("{\"vocab_size\":10,\"hidden_size\":8,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"num_hidden_layers\":1,\"intermediate_size\":16,\"max_position_embeddings\":8,\"rms_norm_eps\":1e-6,\"rope_theta\":10000,\"tie_word_embeddings\":true}")?
+        assert hf_cfg.d_model == 8 && hf_cfg.n_heads == 2 && hf_cfg.hidden_dim == 16 && hf_cfg.tie_weights
+        let g = torch.Graph.new(23)
+        let model = LlmModel.new(mut g, cfg)?
+        let orig = g.values(model.forward(mut g, [0, 3, 5], 1, 3)?)?.to_vec()
+        let blob = save_checkpoint_bytes(g)
+        let g2 = torch.Graph.new(99)
+        let m2 = LlmModel.new(mut g2, cfg)?
+        let n = load_checkpoint_bytes(mut g2, blob)?
+        assert n == g.parameters().len()
+        let reloaded = g2.values(m2.forward(mut g2, [0, 3, 5], 1, 3)?)?.to_vec()
+        for i in 0..orig.len() { assert (orig[i] - reloaded[i]).abs() < 1e-6f32 }
+        let hf = save_hf_checkpoint_bytes(g)?
+        let g3 = torch.Graph.new(7)
+        let m3 = LlmModel.new(mut g3, cfg)?
+        let n_hf = load_checkpoint_bytes(mut g3, hf, true)?
+        assert n_hf == g.parameters().len()
+        let hf_logits = g3.values(m3.forward(mut g3, [0, 3, 5], 1, 3)?)?.to_vec()
+        for i in 0..orig.len() { assert (orig[i] - hf_logits[i]).abs() < 1e-6f32 }
+        assert hf_to_local_name("model.layers.0.self_attn.q_proj.weight") == "layers.0.attn.wq.weight"
+        assert local_to_hf_name("tok_embeddings.weight") == "model.embed_tokens.weight"
+        let header = "{\"w\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}"
+        let mut_head = header
+        while mut_head.len() % 8 != 0 { mut_head = "$mut_head " }
+        let file: Vec<u8> = []
+        for k in 0u64..8 { file.push(((mut_head.len() >> (8 * k)) & 255).to_u8()) }
+        for b in std.bytes.of_str(mut_head) { file.push(b) }
+        file.push(0)
+        file.push(60)
+        let tensors = unpack_safetensors(file)?
+        assert tensors.len() == 1
+        assert (tensors[0].data[0] - 1.0f32).abs() < 1e-6f32
+        let g4 = torch.Graph.new(1)
+        let w = g4.parameter("w", [0.0f32], [1])?
+        let n_f16 = load_named_tensors(mut g4, tensors)?
+        assert n_f16 == 1
+        assert (g4.values(w)?[0] - 1.0f32).abs() < 1e-6f32
+        save_checkpoint(g, "/tmp/llm-ckpt.safetensors")?
+        save_config(cfg, "/tmp/llm-config.json")?
+        let g5 = torch.Graph.new(3)
+        let m5 = LlmModel.new(mut g5, load_config("/tmp/llm-config.json")?)?
+        let _ = load_checkpoint(mut g5, "/tmp/llm-ckpt.safetensors")?
+        let file_logits = g5.values(m5.forward(mut g5, [0, 3, 5], 1, 3)?)?.to_vec()
+        for i in 0..orig.len() { assert (orig[i] - file_logits[i]).abs() < 1e-6f32 }
     }
 }
