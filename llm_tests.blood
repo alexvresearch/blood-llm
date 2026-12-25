@@ -618,6 +618,57 @@ test "tokenizer.json ByteLevel regex, lowercase and prefix space change encoding
     assert plain.len() > 0
 }
 
+test "tokenizer pipeline composes Latin NFC, replaces, strips, posts BOS/EOS and strips a prefix space" {
+    let tok = BpeTokenizer.from_merges([])?
+    tok.nfc = true
+    let decomposed_bytes: Vec<u8> = [101, 204, 129]
+    let composed_bytes: Vec<u8> = [195, 169]
+    let decomposed = std.text.from_utf8_lossy(decomposed_bytes.view_of())
+    let composed = std.text.from_utf8_lossy(composed_bytes.view_of())
+    assert tok.encode(decomposed) == tok.encode(composed)
+    tok.nfc = false
+    assert tok.encode(decomposed) != tok.encode(composed)
+    tok.replacements = [("foo", "bar")]
+    assert tok.encode("foo") == tok.encode("bar")
+    tok.replacements = []
+    tok.strip = true
+    assert tok.encode("  ab  ") == tok.encode("ab")
+    tok.strip = false
+    tok.gpt2_regex = true
+    let greek_punct = tok.encode("α!")
+    let greek = tok.encode("α")
+    let bang = tok.encode("!")
+    assert greek_punct.len() == greek.len() + bang.len()
+    for i in 0..greek.len() { assert greek_punct[i] == greek[i] }
+    for i in 0..bang.len() { assert greek_punct[greek.len() + i] == bang[i] }
+    tok.gpt2_regex = false
+    tok.byte_level = true
+    tok.add_prefix_space = true
+    tok.strip_prefix_space = true
+    let ids = tok.encode("hi")
+    assert tok.decode(ids) == "hi"
+    tok.strip_prefix_space = false
+    tok.add_prefix_space = false
+    tok.byte_level = false
+
+    let json = "{\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFC\"},{\"type\":\"Strip\"},{\"type\":\"Replace\",\"pattern\":{\"String\":\"z\"},\"content\":\"y\"}]},\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"use_regex\":true},\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true},\"post_processor\":{\"type\":\"TemplateProcessing\",\"single\":[{\"SpecialToken\":{\"id\":\"<s>\",\"type_id\":0}},{\"Sequence\":{\"id\":\"A\",\"type_id\":0}},{\"SpecialToken\":{\"id\":\"</s>\",\"type_id\":0}}]},\"added_tokens\":[{\"id\":256,\"content\":\"<s>\",\"special\":true},{\"id\":257,\"content\":\"</s>\",\"special\":true}],\"model\":{\"type\":\"BPE\",\"vocab\":{"
+    let enc = gpt2_byte_encoder()
+    for b in 0u64..256 {
+        if b > 0 { json.push(",") }
+        json.push("\"${gpt2_codepoint_for_test(enc[b])}\":$b")
+    }
+    json.push("},\"merges\":[]}}")
+    let loaded = BpeTokenizer.load_json(json)?
+    assert loaded.nfc && loaded.strip && loaded.gpt2_regex && loaded.add_prefix_space
+    assert loaded.strip_prefix_space && loaded.post_bos && loaded.post_eos
+    assert loaded.replacements.len() == 1
+    assert loaded.encode("  z  ") == loaded.encode("y")
+    assert loaded.decode(loaded.encode("hi")) == "hi"
+    let wrapped = loaded.encode("hi")
+    assert wrapped[0] == 256
+    assert wrapped[wrapped.len() - 1] == 257
+}
+
 test "RoPE and a sliding window continue past the precomputed max_seq table" {
     provide { blas.Ref } {
         let x: Vec<f32> = [1.0, 2.0, -3.0, 4.0]
