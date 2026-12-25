@@ -2,8 +2,8 @@
 
 Decoder-only language-model building blocks on [`torch`](https://github.com/alexvresearch/blood-torch):
 
-- byte-level BPE: train, word-split train, encode/decode, pad batches, save/load, Hugging Face `tokenizer.json` vocab/merges/added tokens, BOS/EOS/PAD/UNK
-- RoPE with interleaved or half-split pairs, position offset, linear scale and NTK base scaling
+- byte-level BPE: train, word-split train, encode/decode, pad batches, save/load, Hugging Face `tokenizer.json` vocab/merges/added tokens, Lowercase, ByteLevel regex, prefix space and whitespace splits
+- RoPE with interleaved or half-split pairs, position offset, linear scale, NTK base scaling, and positions past the precomputed table
 - RMSNorm, SwiGLU, grouped-query / multi-query / multi-head attention
 - causal padding masks for ragged batches, including the cached path
 - KV cache with preallocated buffers, pad keys and an optional sliding window
@@ -12,7 +12,7 @@ Decoder-only language-model building blocks on [`torch`](https://github.com/alex
 - beam search with optional KV cache and length penalty
 - next-token loss (optional ignore index), perplexity, tied embeddings, weight snapshots
 - sliding-window AdamW training, warmup-cosine learning rates, gradient clipping, finite-difference checks
-- config JSON, native safetensors checkpoints, Hugging Face Llama-style name maps, and F16/BF16/F64 tensor reads
+- config JSON, native and sharded safetensors, Hugging Face Llama names, GPT-2 fused `c_attn` split, and F16/BF16/F64 tensor reads
 
 Depends on `torch` and `blas`. MIT license is in `LICENSE`.
 
@@ -43,8 +43,7 @@ Timings from one WSL Debian run are in `BENCH.md`. They are measurements, not a 
 ## Gaps
 
 - no GPU, no paged or multi-user serving cache
-- `tokenizer.json` load reads vocab, merges and added tokens; it does not run a full Hugging Face normalizer / pre-tokenizer pipeline
-- checkpoint load remaps common Llama names and reads F16/BF16/F32/F64; fused GPT-2 `c_attn` tensors and sharded indexes are not imported
-- the sliding window still uses the RoPE table, so absolute positions cannot pass `max_seq`
+- the tokenizer pipeline covers Lowercase, ByteLevel, GPT-2-style splits, prefix space and whitespace; it is not a full Unicode normalizer or SentencePiece stack
+- GPT-2 `c_attn` is split and Conv1D weights are transposed, but this decoder is RMSNorm/SwiGLU/RoPE, so a GPT-2 checkpoint is not a drop-in architecture match
 - the trainer is a single-process next-token loop, not distributed training
 - the reference is NumPy, not PyTorch: this machine has no PyTorch install
