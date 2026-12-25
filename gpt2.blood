@@ -55,6 +55,10 @@ priv fn json_f64_any(root: std.json.DocNode, keys: [str], fallback: f64) -> f64 
 }
 
 /// Loads a GPT-2 `config.json` (`n_embd`, `n_head`, `n_layer`, `n_positions`, `n_inner`).
+pub fn Gpt2Config.save_json(cfg: Gpt2Config) -> str {
+    "{\"vocab_size\":${cfg.vocab_size},\"n_embd\":${cfg.d_model},\"n_head\":${cfg.n_heads},\"n_layer\":${cfg.n_layers},\"n_positions\":${cfg.max_seq},\"n_inner\":${cfg.mlp_dim()},\"layer_norm_epsilon\":${cfg.eps}}"
+}
+
 pub fn Gpt2Config.load_json(text: str) -> Gpt2Config fails { torch.Error } {
     let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadArgument { name: "config" } }
     let root = doc.root()
@@ -198,7 +202,7 @@ priv fn attn_out(mut g: torch.Graph, q: torch.Tensor, k: torch.Tensor, v: torch.
     g.reshape(merged, [batch.to_i64(), seq.to_i64(), (n_heads * head_dim).to_i64()])?
 }
 
-pub fn Gpt2Block.forward(b: Gpt2Block, mut g: torch.Graph, x: torch.Tensor, cfg: Gpt2Config) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+pub fn Gpt2Block.forward(b: Gpt2Block, mut g: torch.Graph, x: torch.Tensor, cfg: Gpt2Config, mask: Option<torch.Tensor> = .None) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let dims = g.shape(x)?.to_vec()
     if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
     let batch = dims[0]
@@ -207,8 +211,8 @@ pub fn Gpt2Block.forward(b: Gpt2Block, mut g: torch.Graph, x: torch.Tensor, cfg:
     let h = g.layer_norm(x, 1, .Some(b.ln1_w), .Some(b.ln1_b), cfg.eps)?
     let qkv = b.c_attn.forward(mut g, h)?
     let parts = split_qkv(mut g, qkv, batch, seq, cfg.n_heads, hd)?
-    let mask = g.causal_mask(seq)?
-    let mixed = attn_out(mut g, parts.0, parts.1, parts.2, batch, seq, cfg.n_heads, hd, mask)?
+    let attn_mask = if mask is .Some(m) { m } else { g.causal_mask(seq)? }
+    let mixed = attn_out(mut g, parts.0, parts.1, parts.2, batch, seq, cfg.n_heads, hd, attn_mask)?
     let a = b.c_proj.forward(mut g, mixed)?
     let y = g.add(x, a)?
     let h2 = g.layer_norm(y, 1, .Some(b.ln2_w), .Some(b.ln2_b), cfg.eps)?
@@ -289,14 +293,27 @@ priv fn embed_inputs(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64
 }
 
 pub fn Gpt2Model.hidden(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    m.hidden_masked(mut g, tokens, batch, seq, [])?
+}
+
+pub fn Gpt2Model.hidden_masked(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, mask: [u64]) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if mask.len() != 0 && mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
     let x = embed_inputs(m, mut g, tokens, batch, seq, 0)?
-    for b in m.blocks { x = b.forward(mut g, x, m.cfg)? }
+    let attn_mask: Option<torch.Tensor> = if mask.len() == 0 { .None } else { .Some(causal_pad_mask(mut g, batch, seq, mask)?) }
+    for b in m.blocks { x = b.forward(mut g, x, m.cfg, attn_mask)? }
     g.layer_norm(x, 1, .Some(m.ln_f_w), .Some(m.ln_f_b), m.cfg.eps)?
 }
 
 /// Logits `[batch, seq, vocab]` from the tied token embedding.
 pub fn Gpt2Model.forward(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     let h = m.hidden(mut g, tokens, batch, seq)?
+    let wt = g.transpose(m.wte.weight, 0, 1)?
+    g.matmul(h, wt)?
+}
+
+pub fn Gpt2Model.forward_masked(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, mask: [u64]) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
+    let h = m.hidden_masked(mut g, tokens, batch, seq, mask)?
     let wt = g.transpose(m.wte.weight, 0, 1)?
     g.matmul(h, wt)?
 }
@@ -313,10 +330,18 @@ pub fn Gpt2Model.forward_cached(m: Gpt2Model, mut g: torch.Graph, tokens: [u64],
 }
 
 pub fn Gpt2Model.loss(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    m.loss_masked(mut g, tokens, targets, batch, seq, [])?
+}
+
+pub fn Gpt2Model.loss_masked(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64, mask: [u64]) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
-    let logits = m.forward(mut g, tokens, batch, seq)?
+    if mask.len() != 0 && mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
+    let logits = if mask.len() == 0 { m.forward(mut g, tokens, batch, seq)? } else { m.forward_masked(mut g, tokens, batch, seq, mask)? }
     let flat = g.reshape(logits, [(batch * seq).to_i64(), m.cfg.vocab_size.to_i64()])?
-    g.cross_entropy(flat, targets, .None, .None)?
+    if mask.len() == 0 { return g.cross_entropy(flat, targets, .None, .None)? }
+    let ign = m.cfg.vocab_size
+    let used: Vec<u64> = [if mask[i] == 0 { ign } else { targets[i] } for i in 0..targets.len()]
+    g.cross_entropy(flat, used, .None, .Some(ign))?
 }
 
 pub fn generate_gpt2(
@@ -464,4 +489,37 @@ pub fn save_gpt2_hf_bytes(g: torch.Graph) -> Vec<u8> fails { torch.Error } {
         }
     }
     pack_safetensors(names, shapes, tensors)?
+}
+
+pub fn save_gpt2_checkpoint(g: torch.Graph, path: str) needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    std.sys.Fs.write(path, save_gpt2_hf_bytes(g)?)?
+}
+
+pub fn load_gpt2_checkpoint(mut g: torch.Graph, path: str, strict: bool = true) -> u64 needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    load_gpt2_checkpoint_bytes(mut g, std.sys.Fs.read(path)?, strict, true)?
+}
+
+pub fn save_gpt2_config(cfg: Gpt2Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(cfg.save_json()))?
+}
+
+pub fn load_gpt2_config(path: str) -> Gpt2Config needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    let text = std.text.from_utf8(std.sys.Fs.read(path)?) ?? ""
+    Gpt2Config.load_json(text)?
+}
+
+/// Loads a GPT-2 directory with `model.safetensors` or a sharded `model.safetensors.index.json`.
+pub fn load_gpt2_dir(mut g: torch.Graph, dir: str, strict: bool = true) -> u64 needs { std.sys.Fs } fails { torch.Error, std.sys.IoError } {
+    let single = join_dir(dir, "model.safetensors")
+    if std.sys.Fs.exists(single)? { return load_gpt2_checkpoint(mut g, single, strict)? }
+    let index_path = join_dir(dir, "model.safetensors.index.json")
+    let index = std.text.from_utf8(std.sys.Fs.read(index_path)?) ?? ""
+    let refs = parse_shard_index(index)?
+    let shards: Vec<(str, Vec<u8>)> = []
+    for r in refs {
+        let seen = false
+        for s in shards { if s.0 == r.file { seen = true } }
+        if !seen { shards.push((r.file.clone(), std.sys.Fs.read(join_dir(dir, r.file))?)) }
+    }
+    load_gpt2_tensors(mut g, unpack_sharded(index, shards)?, strict, true)?
 }

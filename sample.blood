@@ -341,6 +341,14 @@ pub fn beam_search(
     mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
     num_beams: u64 = 4, length_penalty: f64 = 0.0, eos_id: Option<u64> = .None,
 ) -> Vec<(Vec<u64>, f64)> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    beam_search_with(mut g, model, prompt, max_new, num_beams, length_penalty, GenerateOptions { eos_id })?
+}
+
+/// Beam search that applies the same logit penalties, bias and n-gram bans as `generate_with`.
+pub fn beam_search_with(
+    mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
+    num_beams: u64 = 4, length_penalty: f64 = 0.0, opt: GenerateOptions = GenerateOptions {},
+) -> Vec<(Vec<u64>, f64)> needs { blas.Blas } fails { torch.Error, blas.Error } {
     if num_beams == 0 { fail torch.Error.BadArgument { name: "num_beams" } }
     if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
     let saved = g.grad_enabled
@@ -349,6 +357,7 @@ pub fn beam_search(
     let finished: Vec<(Vec<u64>, f64)> = []
     let v = model.cfg.vocab_size
     let prompt_len = prompt.len()
+    let eos_id = opt.eos_id
     for _ in 0..max_new {
         let cands: Vec<(Vec<u64>, f64)> = []
         for b in beams {
@@ -361,7 +370,8 @@ pub fn beam_search(
             let clen = ctx.len()
             let logits = model.forward(mut g, ctx, 1, clen)?
             let all = g.values(logits)?
-            let last: Vec<f64> = [all[(clen - 1) * v + j].to_f64() for j in 0..v]
+            let raw: Vec<f64> = [all[(clen - 1) * v + j].to_f64() for j in 0..v]
+            let last = apply_generate_penalties(raw, b.0, opt)
             let lp = log_softmax(last)
             g.clear()
             let ord = [j for j in 0..v]

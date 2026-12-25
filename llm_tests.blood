@@ -797,3 +797,77 @@ test "trainer accumulation, eval loss, padded rows and tokenizer_config specials
         assert ids[ids.len() - 1] == eos
     }
 }
+
+test "GPT-2 pad masks, config files, sharded directory load and tokenizer directories" {
+    provide { blas.Ref, std.sys.Host } {
+        let cfg = Gpt2Config.load_json(Gpt2Config { vocab_size: 16, d_model: 8, n_heads: 2, n_layers: 1, max_seq: 8, hidden_dim: 16 }.save_json())?
+        let g = torch.Graph.new(23)
+        let model = Gpt2Model.new(mut g, cfg)?
+        let open = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        let masked_a = g.values(model.forward_masked(mut g, [1, 2, 3], 1, 3, [0, 1, 1])?)?.to_vec()
+        let masked_b = g.values(model.forward_masked(mut g, [9, 2, 3], 1, 3, [0, 1, 1])?)?.to_vec()
+        for i in 16..48 { assert (masked_a[i] - masked_b[i]).abs() < 1e-5f32 }
+        let changed = false
+        for i in 16..48 { if (open[i] - masked_a[i]).abs() > 1e-5f32 { changed = true } }
+        assert changed
+        let loss = g.item(model.loss_masked(mut g, [1, 2, 3], [2, 3, 4], 1, 3, [1, 1, 0])?)?
+        assert loss > 0.0
+
+        save_gpt2_config(cfg, "/tmp/gpt2-config.json")?
+        let loaded_cfg = load_gpt2_config("/tmp/gpt2-config.json")?
+        assert loaded_cfg.d_model == 8 && loaded_cfg.n_layers == 1
+        save_gpt2_checkpoint(g, "/tmp/gpt2-model.safetensors")?
+        let g2 = torch.Graph.new(3)
+        let model2 = Gpt2Model.new(mut g2, cfg)?
+        let n = load_gpt2_checkpoint(mut g2, "/tmp/gpt2-model.safetensors")?
+        assert n == g.names().to_vec().len()
+        let file_logits = g2.values(model2.forward(mut g2, [1, 2, 3], 1, 3)?)?.to_vec()
+        for i in 0..open.len() { assert (open[i] - file_logits[i]).abs() < 1e-5f32 }
+
+        let packed = save_gpt2_hf_bytes(g)?
+        let tensors = unpack_safetensors(packed)?
+        let mid = tensors.len() / 2
+        let n1: Vec<str> = []
+        let s1: Vec<Vec<u64>> = []
+        let t1: Vec<Vec<f32>> = []
+        let n2: Vec<str> = []
+        let s2: Vec<Vec<u64>> = []
+        let t2: Vec<Vec<f32>> = []
+        for i in 0..tensors.len() {
+            if i < mid {
+                n1.push(tensors[i].name.clone()); s1.push(tensors[i].shape.clone()); t1.push(tensors[i].data.clone())
+            } else {
+                n2.push(tensors[i].name.clone()); s2.push(tensors[i].shape.clone()); t2.push(tensors[i].data.clone())
+            }
+        }
+        std.sys.Fs.write("/tmp/gpt2-dir/model-a.safetensors", pack_safetensors(n1, s1, t1)?)?
+        std.sys.Fs.write("/tmp/gpt2-dir/model-b.safetensors", pack_safetensors(n2, s2, t2)?)?
+        let index = "{\"weight_map\":{"
+        for i in 0..tensors.len() {
+            if i > 0 { index.push(",") }
+            let file = if i < mid { "model-a.safetensors" } else { "model-b.safetensors" }
+            index.push("\"${tensors[i].name}\":\"$file\"")
+        }
+        index.push("}}")
+        std.sys.Fs.write("/tmp/gpt2-dir/model.safetensors.index.json", std.bytes.of_str(index))?
+        let g3 = torch.Graph.new(4)
+        let model3 = Gpt2Model.new(mut g3, cfg)?
+        let ns = load_gpt2_dir(mut g3, "/tmp/gpt2-dir")?
+        assert ns == g.names().to_vec().len()
+        let shard_logits = g3.values(model3.forward(mut g3, [1, 2, 3], 1, 3)?)?.to_vec()
+        for i in 0..open.len() { assert (open[i] - shard_logits[i]).abs() < 1e-5f32 }
+
+        let tok = BpeTokenizer.from_merges([])?.with_special()
+        std.sys.Fs.write("/tmp/tok-dir/tokenizer.json", std.bytes.of_str(tok.save_json()))?
+        std.sys.Fs.write("/tmp/tok-dir/tokenizer_config.json", std.bytes.of_str("{\"bos_token\":\"<bos>\",\"eos_token\":\"<eos>\",\"add_bos_token\":true}"))?
+        let from_dir = BpeTokenizer.load_dir("/tmp/tok-dir")?
+        assert from_dir.post_bos
+        assert from_dir.special.bos is .Some(_)
+
+        let gl = torch.Graph.new(7)
+        let llama = LlmModel.new(mut gl, LlmConfig { vocab_size: 16, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 })?
+        let beams = beam_search_with(mut gl, llama, [1, 2], 1, 2, 0.0, GenerateOptions { logit_bias: [(9, 40.0)] })?
+        assert beams.len() > 0
+        assert beams[0].0[beams[0].0.len() - 1] == 9
+    }
+}
