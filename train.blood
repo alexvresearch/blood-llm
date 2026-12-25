@@ -1,0 +1,92 @@
+/// Next-token windows, a small AdamW trainer, warmup-cosine learning rates and finite-difference checks.
+namespace llm
+
+/// Builds `(src, tgt)` windows of length `seq` from a token stream. Each target is the next token.
+pub fn token_windows(ids: [u64], seq: u64) -> Vec<(Vec<u64>, Vec<u64>)> fails { torch.Error } {
+    if seq == 0 { fail torch.Error.BadArgument { name: "seq" } }
+    if ids.len() <= seq { fail torch.Error.BadArgument { name: "ids" } }
+    let out: Vec<(Vec<u64>, Vec<u64>)> = []
+    let i: u64 = 0
+    while i + seq < ids.len() {
+        out.push((ids[i..i + seq].to_vec(), ids[i + 1..i + seq + 1].to_vec()))
+        i += 1
+    }
+    move out
+}
+
+/// Linear warmup to `max_lr`, then cosine decay to `min_lr` over `total` steps.
+pub fn warmup_cosine_lr(step: u64, warmup: u64, total: u64, max_lr: f64, min_lr: f64) -> f64 {
+    if total == 0 { return min_lr }
+    if warmup > 0 && step < warmup {
+        return max_lr * (step + 1).to_f64() / warmup.to_f64()
+    }
+    if step >= total { return min_lr }
+    let span = if total > warmup { total - warmup } else { 1 }
+    let progress = (step - warmup).to_f64() / span.to_f64()
+    let cosine = (1.0 + (progress * std.f64.PI).cos()) * 0.5
+    min_lr + (max_lr - min_lr) * cosine
+}
+
+pub struct TrainConfig {
+    pub steps: u64 = 40,
+    pub lr: f64 = 0.05,
+    pub clip: f64 = 1.0,
+    pub warmup: u64 = 0,
+    pub min_lr: f64 = 0.0,
+}
+
+/// Trains `model` on sliding next-token windows and returns the loss after each step.
+pub fn train_steps(
+    mut g: torch.Graph, model: LlmModel, ids: [u64], seq: u64, cfg: TrainConfig = TrainConfig {},
+) -> Vec<f64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let windows = token_windows(ids, seq)?
+    if windows.len() == 0 { fail torch.Error.BadArgument { name: "windows" } }
+    let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr))?
+    let losses: Vec<f64> = []
+    for step in 0..cfg.steps {
+        let pair = windows[step % windows.len()]
+        let src = pair.0.clone()
+        let tgt = pair.1.clone()
+        opt.lr = warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr)
+        g.zero_grad()
+        let loss = model.loss(mut g, src, tgt, 1, seq)?
+        losses.push(g.item(loss)?)
+        g.backward(loss)?
+        if cfg.clip > 0.0 {
+            let params = g.parameters()
+            let _ = g.clip_grad_norm(params, cfg.clip)?
+        }
+        opt.step(mut g)?
+    }
+    move losses
+}
+
+/// Central finite-difference check for one entry of a named parameter.
+/// Returns the absolute difference between the analytic gradient and `(L+ - L-) / (2 eps)`.
+pub fn finite_diff_grad(
+    mut g: torch.Graph, model: LlmModel, tokens: [u64], targets: [u64], seq: u64,
+    name: str, index: u64, eps: f64 = 1e-3,
+) -> f64 needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if eps <= 0.0 { fail torch.Error.BadArgument { name: "eps" } }
+    let param = g.named(name)?
+    let orig = g.values(param)?.to_vec()
+    if index >= orig.len() { fail torch.Error.BadArgument { name: "index" } }
+    g.zero_grad()
+    let loss = model.loss(mut g, tokens, targets, 1, seq)?
+    g.backward(loss)?
+    let .Some(grad) = g.grad(param)? else { fail torch.Error.BadArgument { name: "grad" } }
+    let analytic = grad[index].to_f64()
+    let plus = orig.clone()
+    plus[index] = plus[index] + eps.to_f32()
+    g.assign(param, plus)?
+    g.zero_grad()
+    let lp = g.item(model.loss(mut g, tokens, targets, 1, seq)?)?
+    let minus = orig.clone()
+    minus[index] = minus[index] - eps.to_f32()
+    g.assign(param, minus)?
+    g.zero_grad()
+    let lm = g.item(model.loss(mut g, tokens, targets, 1, seq)?)?
+    g.assign(param, orig)?
+    let numeric = (lp - lm) / (2.0 * eps)
+    (analytic - numeric).abs()
+}

@@ -1,4 +1,4 @@
-/// Autoregressive sampling: greedy, temperature, top-k, top-p (nucleus), min-p and repetition penalty.
+/// Autoregressive sampling: greedy, temperature, top-k, top-p, min-p, typical, and token penalties.
 namespace llm
 
 @derive(Copy, std.Eq, std.Show)
@@ -8,14 +8,18 @@ pub enum Sampling {
     TopK { k: u64, temp: f64 = 1.0 },
     TopP { p: f64, temp: f64 = 1.0 },
     MinP { p: f64, temp: f64 = 1.0 },
+    Typical { p: f64, temp: f64 = 1.0 },
+    TopKTopP { k: u64, p: f64, temp: f64 = 1.0 },
 }
 
-@derive(Copy, std.Eq, std.Show)
 pub struct GenerateOptions {
     pub seed: u64 = 0,
     pub repetition_penalty: f64 = 1.0,
+    pub frequency_penalty: f64 = 0.0,
+    pub presence_penalty: f64 = 0.0,
     pub eos_id: Option<u64> = .None,
     pub min_new: u64 = 0,
+    pub stop: Vec<u64> = [],
 }
 
 /// Scales logits of previously generated tokens down by `penalty` (>= 1.0).
@@ -26,6 +30,42 @@ pub fn apply_repetition_penalty(logits: [f64], seen: [u64], penalty: f64) -> Vec
         if id < out.len() {
             out[id] = if out[id] > 0.0 { out[id] / penalty } else { out[id] * penalty }
         }
+    }
+    move out
+}
+
+/// Subtracts `penalty` once from every token that already appears in `seen`.
+pub fn apply_presence_penalty(logits: [f64], seen: [u64], penalty: f64) -> Vec<f64> {
+    let out = logits.to_vec()
+    if penalty == 0.0 { return move out }
+    let hit: Map<u64, bool> = Map.new<u64, bool>()
+    for id in seen { hit.insert(id, true) }
+    for (id, _) in hit.entries() {
+        if id < out.len() { out[id] = out[id] - penalty }
+    }
+    move out
+}
+
+/// Adds a per-token bias. Missing IDs leave the logit unchanged.
+pub fn apply_logit_bias(logits: [f64], bias: [(u64, f64)]) -> Vec<f64> {
+    let out = logits.to_vec()
+    for (id, delta) in bias {
+        if id < out.len() { out[id] = out[id] + delta }
+    }
+    move out
+}
+
+/// Subtracts `penalty * count(id)` from each previously seen token.
+pub fn apply_frequency_penalty(logits: [f64], seen: [u64], penalty: f64) -> Vec<f64> {
+    let out = logits.to_vec()
+    if penalty == 0.0 { return move out }
+    let counts: Map<u64, u64> = Map.new<u64, u64>()
+    for id in seen {
+        let prev = counts.lookup(id) ?? 0
+        counts.insert(id, prev + 1)
+    }
+    for (id, c) in counts.entries() {
+        if id < out.len() { out[id] = out[id] - penalty * c.to_f64() }
     }
     move out
 }
@@ -117,6 +157,42 @@ pub fn sample(logits: [f64], strategy: Sampling, mut r: std.rand.Rng) -> u64 {
             let norm: Vec<f64> = [v / sum for v in masked]
             draw_from(norm, mut r)
         }
+        .Typical { p, temp } => {
+            if temp <= 0.0 { return greedy_sample(logits) }
+            let probs = probs_with_temp(logits, temp)
+            let n = probs.len()
+            let entropy: f64 = 0.0
+            for v in probs { if v > 0.0 { entropy -= v * v.ln() } }
+            let ord = [i for i in 0..n]
+            std.slice.sort_by(mut ord) { a, b =>
+                let da = if probs[a] <= 0.0 { 1e30 } else { (0.0 - probs[a].ln() - entropy).abs() }
+                let db = if probs[b] <= 0.0 { 1e30 } else { (0.0 - probs[b].ln() - entropy).abs() }
+                if da < db { .Less } else if da > db { .Greater } else { a.cmp(b) }
+            }
+            let masked: Vec<f64> = [0.0 for _ in 0..n]
+            let cum: f64 = 0.0
+            let sum: f64 = 0.0
+            let thresh = std.f64.min(std.f64.max(p, 0.0), 1.0)
+            for idx in ord {
+                masked[idx] = probs[idx]
+                cum += probs[idx]
+                sum += probs[idx]
+                if cum >= thresh { break }
+            }
+            if sum == 0.0 { return greedy_sample(logits) }
+            let norm: Vec<f64> = [v / sum for v in masked]
+            draw_from(norm, mut r)
+        }
+        .TopKTopP { k, p, temp } => {
+            if temp <= 0.0 { return greedy_sample(logits) }
+            let n = logits.len()
+            let keep = std.num.clamp(k, 1, n)
+            let ord = [i for i in 0..n]
+            std.slice.sort_by(mut ord) { a, b => if logits[b] < logits[a] { .Less } else if logits[b] > logits[a] { .Greater } else { a.cmp(b) } }
+            let filtered: Vec<f64> = [-std.f64.INFINITY for _ in 0..n]
+            for i in 0..keep { filtered[ord[i]] = logits[ord[i]] }
+            sample(filtered, .TopP { p, temp }, mut r)
+        }
     }
 }
 
@@ -124,11 +200,26 @@ priv fn last_logits(all: [f32], seq: u64, vocab: u64) -> Vec<f64> {
     [all[(seq - 1) * vocab + j].to_f64() for j in 0..vocab]
 }
 
+pub fn sequence_ends_with(seq: [u64], stop: [u64]) -> bool {
+    if stop.len() == 0 || seq.len() < stop.len() { return false }
+    for i in 0..stop.len() {
+        if seq[seq.len() - stop.len() + i] != stop[i] { return false }
+    }
+    true
+}
+
+pub fn apply_generate_penalties(logits: [f64], seen: [u64], opt: GenerateOptions) -> Vec<f64> {
+    let a = apply_repetition_penalty(logits, seen, opt.repetition_penalty)
+    let b = apply_frequency_penalty(a, seen, opt.frequency_penalty)
+    apply_presence_penalty(b, seen, opt.presence_penalty)
+}
+
 priv fn stopped(seq: [u64], prompt_len: u64, opt: GenerateOptions, produced: u64) -> bool {
     if produced < opt.min_new { return false }
     if opt.eos_id is .Some(eos) {
         if seq.len() > prompt_len && seq[seq.len() - 1] == eos { return true }
     }
+    if seq.len() > prompt_len && sequence_ends_with(seq, opt.stop) { return true }
     false
 }
 
@@ -156,7 +247,7 @@ pub fn generate_with(
         let logits_t = model.forward(mut g, ctx, 1, clen)?
         let v = model.cfg.vocab_size
         let all = g.values(logits_t)?
-        let last = apply_repetition_penalty(last_logits(all, clen, v), seq, opt.repetition_penalty)
+        let last = apply_generate_penalties(last_logits(all, clen, v), seq, opt)
         seq.push(sample(last, strategy, mut r))
         g.clear()
         if stopped(seq, prompt.len(), opt, step + 1) { break }

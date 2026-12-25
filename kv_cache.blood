@@ -167,23 +167,25 @@ pub fn generate_cached_with(
     let logits = model.forward_cached(mut g, seq, 1, plen, mut cache)?
     let all = g.values(logits)?
     let raw_last: Vec<f64> = [all[(plen - 1) * v + j].to_f64() for j in 0..v]
-    let last = apply_repetition_penalty(raw_last, seq, opt.repetition_penalty)
+    let last = apply_generate_penalties(raw_last, seq, opt)
     g.clear()
     if max_new > 0 {
         let next = sample(last, strategy, mut r)
         seq.push(next)
-        if !(opt.eos_id is .Some(eos) && next == eos && opt.min_new <= 1) {
+        let stop_now = (opt.eos_id is .Some(eos) && next == eos && opt.min_new <= 1) || (sequence_ends_with(seq, opt.stop) && opt.min_new <= 1)
+        if !stop_now {
             for step in 1..max_new {
                 if cache.len() >= model.cfg.max_seq { break }
                 let cur = [seq[seq.len() - 1]]
                 let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache)?
                 let vals = g.values(step_logits)?
                 let raw_row: Vec<f64> = [vals[j].to_f64() for j in 0..v]
-                let row = apply_repetition_penalty(raw_row, seq, opt.repetition_penalty)
+                let row = apply_generate_penalties(raw_row, seq, opt)
                 g.clear()
                 let tok = sample(row, strategy, mut r)
                 seq.push(tok)
                 if opt.eos_id is .Some(eos) && tok == eos && step + 1 >= opt.min_new { break }
+                if sequence_ends_with(seq, opt.stop) && step + 1 >= opt.min_new { break }
             }
         }
     }

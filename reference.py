@@ -67,6 +67,71 @@ def bpe_train(corpus: str, target: int):
     return vocab, merges
 
 
+def word_pieces(data: bytes):
+    out = []
+    i = 0
+    while i < len(data):
+        space = data[i] in (9, 10, 13, 32)
+        piece = bytearray()
+        while i < len(data) and ((data[i] in (9, 10, 13, 32)) == space):
+            piece.append(data[i])
+            i += 1
+        out.append(bytes(piece))
+    return out
+
+
+def bpe_train_words(corpus: str, target: int):
+    vocab = [[b] for b in range(256)]
+    merges = []
+    words = []
+    freq = []
+    index = {}
+    for piece in word_pieces(corpus.encode("utf-8")):
+        key = bytes(piece)
+        if key in index:
+            freq[index[key]] += 1
+        else:
+            index[key] = len(words)
+            words.append(list(piece))
+            freq.append(1)
+    limit = max(target, 256)
+    while len(vocab) < limit:
+        counts = {}
+        for w, ids in enumerate(words):
+            if len(ids) < 2:
+                continue
+            for i in range(len(ids) - 1):
+                key = pair_key(ids[i], ids[i + 1])
+                counts[key] = counts.get(key, 0) + freq[w]
+        best_key = 0
+        best_cnt = 0
+        for k, c in counts.items():
+            if c > best_cnt or (c == best_cnt and k < best_key):
+                best_cnt = c
+                best_key = k
+        if best_cnt < 2:
+            break
+        left = best_key >> 32
+        right = best_key & 0xFFFFFFFF
+        new_id = len(vocab)
+        vocab.append(vocab[left] + vocab[right])
+        merges.append((left, right, new_id))
+        words = [apply_merge(ids, left, right, new_id) for ids in words]
+    return vocab, merges
+
+
+def bpe_encode_words(text: str, merges):
+    ids = []
+    for piece in word_pieces(text.encode("utf-8")):
+        part = list(piece)
+        for left, right, merged in merges:
+            if len(part) < 2:
+                break
+            part = apply_merge(part, left, right, merged)
+        ids.extend(part)
+    return ids
+
+
 def bpe_encode(text: str, merges):
     ids = list(text.encode("utf-8"))
     for left, right, merged in merges:
@@ -83,7 +148,9 @@ def bpe_decode(ids, vocab):
     return bytes(raw).decode("utf-8")
 
 
-def rope_tables(head_dim, max_seq, base=ROPE_BASE, scale=1.0):
+def rope_tables(head_dim, max_seq, base=ROPE_BASE, scale=1.0, ntk_alpha=1.0):
+    if ntk_alpha != 1.0:
+        base = base * (ntk_alpha ** (head_dim / (head_dim - 2)))
     half = head_dim // 2
     cos = np.zeros((max_seq, half), dtype=np.float64)
     sin = np.zeros((max_seq, half), dtype=np.float64)
@@ -310,6 +377,16 @@ def emit_cases():
     lines.append("rope_half 4 3 2 1")
     lines.append(fmt(raw))
     lines.append(fmt(half))
+    ntk_cos, ntk_sin = rope_tables(head_dim, 8, ntk_alpha=2.0)
+    ntk = apply_rope_interleaved(raw, ntk_cos, ntk_sin, 1)
+    lines.append("rope_ntk 4 3 2 1")
+    lines.append(fmt(raw))
+    lines.append(fmt(ntk))
+    word_vocab, word_merges = bpe_train_words(corpus, 270)
+    word_ids = bpe_encode_words(corpus, word_merges)
+    lines.append("bpe_words 270")
+    lines.append(corpus)
+    lines.append(" ".join(str(i) for i in word_ids))
 
     x = rng.uniform(-1, 1, size=(2, 3, 8)).astype(np.float32)
     w = rng.uniform(0.5, 1.5, size=(8,)).astype(np.float32)
@@ -368,6 +445,14 @@ def emit_cases():
     lines.append("greedy")
     lines.append(fmt(sample_logits))
     lines.append(str(greedy(sample_logits)))
+    freq_logits = [3.0, 3.0, 3.0]
+    freq_seen = [1, 1]
+    freq_out = freq_logits[:]
+    freq_out[1] = freq_out[1] - 0.5 * 2
+    lines.append("freq_penalty")
+    lines.append(fmt(freq_logits))
+    lines.append(" ".join(str(i) for i in freq_seen))
+    lines.append(fmt(freq_out))
 
     def fake_step(seq):
         # deterministic toy logits from the last token

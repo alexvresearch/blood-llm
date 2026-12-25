@@ -2,15 +2,20 @@
 
 Decoder-only language-model building blocks on [`torch`](https://github.com/alexvresearch/blood-torch):
 
-- byte-level BPE (train, encode/decode, save/load, BOS/EOS/PAD/UNK)
+- byte-level BPE: train, word-split train, encode/decode, pad batches, save/load, GPT-2 `tokenizer.json` merges, BOS/EOS/PAD/UNK
 - RoPE with interleaved or half-split pairs, position offset, linear scale and NTK base scaling
 - RMSNorm, SwiGLU, grouped-query / multi-query / multi-head attention
 - KV cache for incremental decoding
-- greedy, temperature, top-k, top-p and min-p sampling, repetition penalty, EOS stop
+- greedy, temperature, top-k, top-p, min-p, typical and top-k+top-p sampling
+- repetition, frequency and presence penalties, logit bias, EOS, `min_new` and stop sequences
 - beam search with optional KV cache and length penalty
-- next-token loss, perplexity, tied embeddings, safetensors round-trip through `torch`
+- next-token loss (optional ignore index), perplexity, tied embeddings, weight snapshots
+- sliding-window AdamW training, warmup-cosine learning rates, gradient clipping, finite-difference checks
+- safetensors round-trip through `torch`
 
 Depends on `torch` and `blas`. MIT license is in `LICENSE`.
+
+This is a working CPU library with tests and a NumPy reference. It is not a finished port of a production LLM stack.
 
 ## Check
 
@@ -36,7 +41,8 @@ Timings from one WSL Debian run are in `BENCH.md`. They are measurements, not a 
 
 ## Gaps
 
-- no GPU, no paged or multi-user serving cache
-- no Hugging Face `tokenizer.json` or pretrained checkpoint importer beyond `torch` safetensors
-- training is a single-graph AdamW loop, not a full trainer
+- no GPU, no paged or multi-user serving cache, no padding mask for ragged batches
+- `tokenizer.json` load reads this package's merge list, not a full Hugging Face tokenizer
+- no pretrained checkpoint importer beyond `torch` safetensors
+- the trainer is a single-process next-token loop, not distributed training
 - the reference is NumPy, not PyTorch: this machine has no PyTorch install

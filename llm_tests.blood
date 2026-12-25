@@ -227,8 +227,160 @@ test "recorded NumPy reference answers match BPE, RoPE, RMSNorm, SwiGLU, GQA for
     provide { blas.Ref, std.sys.Host } {
         let text = load_cases()?
         let n = replay_cases(text)?
-        assert n >= 8
+        assert n >= 12
         let err = replay_model_and_cache(text)?
         assert err < 2e-4
+    }
+}
+
+test "word BPE, pad batches and tokenizer.json round-trip keep the same encodings" {
+    let corpus = "banana bandana banana bandana banana bandana"
+    let words = BpeTokenizer.train_words(corpus, 270)
+    assert words.split_words
+    let joined = words.encode("banana bandana")
+    let parts: Vec<u64> = []
+    for id in words.encode("banana") { parts.push(id) }
+    for id in words.encode(" ") { parts.push(id) }
+    for id in words.encode("bandana") { parts.push(id) }
+    assert joined == parts
+    let saved = BpeTokenizer.load(words.save())?
+    assert saved.split_words
+    assert saved.encode(corpus) == words.encode(corpus)
+    let json = words.save_json()
+    let from_json = BpeTokenizer.load_json(json)?
+    assert from_json.split_words
+    assert from_json.encode(corpus) == words.encode(corpus)
+    let tok = BpeTokenizer.train(corpus, 270).with_special()
+    let rows = tok.encode_batch(["ab", "abcd"])
+    let packed = tok.pad_batch(rows, 4)?
+    let .Some(pad) = tok.special.pad else { assert false; return }
+    assert packed.len() == 8
+    assert packed[2] == pad && packed[3] == pad
+    let decoded = tok.decode_batch(rows)
+    assert decoded[0] == "ab" && decoded[1] == "abcd"
+    let enc = gpt2_byte_encoder()
+    let dec = gpt2_byte_decoder()
+    for b in 0u64..256 {
+        let .Some(back) = dec.lookup(enc[b]) else { assert false; return }
+        assert back == b.to_u8()
+    }
+}
+
+test "causal attention, batch rows, invalid configs and half-RoPE tensors stay consistent" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(19)
+        let cfg = LlmConfig { vocab_size: 12, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 2, hidden_dim: 16, max_seq: 12 }
+        let model = LlmModel.new(mut g, cfg)?
+        let a = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        let b = g.values(model.forward(mut g, [1, 2, 9], 1, 3)?)?.to_vec()
+        let v = cfg.vocab_size
+        for j in 0..v { assert (a[j] - b[j]).abs() < 1e-5f32 }
+        let batched = g.values(model.forward(mut g, [1, 2, 3, 1, 2, 3], 2, 3)?)?.to_vec()
+        assert batched.len() == 2 * 3 * v
+        for j in 0..3 * v { assert (batched[j] - a[j]).abs() < 1e-5f32 }
+        let bad_heads = try { let _ = LlmModel.new(mut torch.Graph.new(1), LlmConfig { vocab_size: 8, d_model: 8, n_heads: 3, n_kv_heads: 1, n_layers: 1, hidden_dim: 8, max_seq: 4 })?; false } catch { torch.Error.BadArgument { .. } => true, _ => false }
+        assert bad_heads
+        let bad_kv = try { let _ = LlmModel.new(mut torch.Graph.new(1), LlmConfig { vocab_size: 8, d_model: 8, n_heads: 4, n_kv_heads: 3, n_layers: 1, hidden_dim: 8, max_seq: 4 })?; false } catch { torch.Error.BadArgument { .. } => true, _ => false }
+        assert bad_kv
+        let x: Vec<f32> = [1.0, 2.0, -3.0, 4.0, 0.5, -1.5, 2.5, -0.5]
+        let half = RopeTable.new(4, 8, 10000.0, 1.0, 1.0, .Half)?
+        let xt = g.tensor(x, [1, 1, 2, 4])?
+        let yt = apply_rope(mut g, half, xt, 0)?
+        let want = apply_rope_values(half, x, 1, 2, 0)?
+        let got = g.values(yt)?
+        for i in 0..x.len() { assert (got[i] - want[i]).abs() < 1e-5f32 }
+        let plain = RopeTable.new(4, 8)?
+        let ntk = RopeTable.new(4, 8, 10000.0, 1.0, 2.0)?
+        assert ntk.base > plain.base
+        assert ntk.cos[ntk.cos.len() - 1] != plain.cos[plain.cos.len() - 1]
+        let half_cfg = LlmConfig { vocab_size: 12, d_model: 8, n_heads: 4, n_kv_heads: 2, n_layers: 1, hidden_dim: 16, max_seq: 8, rope_layout: .Half }
+        let g2 = torch.Graph.new(29)
+        let half_model = LlmModel.new(mut g2, half_cfg)?
+        let full = g2.values(half_model.forward(mut g2, [1, 4, 2], 1, 3)?)?.to_vec()
+        let cache = KvCache.new(half_cfg, 1)
+        let step: Vec<f32> = []
+        for t in [1u64, 4, 2] {
+            let logits = half_model.forward_cached(mut g2, [t], 1, 1, mut cache)?
+            for v0 in g2.values(logits)? { step.push(v0) }
+            g2.clear()
+        }
+        for i in 0..full.len() { assert (full[i] - step[i]).abs() < 1e-4f32 }
+    }
+}
+
+test "typical, top-k top-p, frequency and presence penalties stay on the kept support" {
+    let r = std.rand.seeded(11)
+    for _ in 0u64..20 {
+        let id = sample([8.0, 7.5, -20.0], .Typical { p: 0.9, temp: 1.0 }, mut r)
+        assert id == 0 || id == 1
+    }
+    for _ in 0u64..20 {
+        let id = sample([4.0, 3.0, 2.0, -10.0], .TopKTopP { k: 2, p: 0.95, temp: 1.0 }, mut r)
+        assert id == 0 || id == 1
+    }
+    let freq = apply_frequency_penalty([3.0, 3.0, 3.0], [1, 1], 0.5)
+    assert (freq[1] - 2.0).abs() < 1e-12
+    let pres = apply_presence_penalty([3.0, 3.0, 3.0], [1, 1], 1.0)
+    assert (pres[1] - 2.0).abs() < 1e-12 && pres[0] == 3.0
+    let biased = apply_logit_bias([1.0, 1.0], [(1, 5.0)])
+    assert greedy_sample(biased) == 1
+}
+
+test "trainer lowers loss, finite differences match a parameter gradient, and snapshots restore weights" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(11)
+        let cfg = LlmConfig { vocab_size: 8, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+        let model = LlmModel.new(mut g, cfg)?
+        let losses = train_steps(mut g, model, [0, 1, 2, 3, 4, 5], 4, TrainConfig { steps: 30, lr: 0.05, clip: 1.0 })?
+        assert losses.len() == 30
+        assert losses[losses.len() - 1] < losses[0] * 0.5
+        let snap = snapshot_weights(g)?
+        let before = g.values(model.forward(mut g, [0, 1, 2, 3], 1, 4)?)?.to_vec()
+        let t = g.named("tok_embeddings.weight")?
+        let zeros: Vec<f32> = [0.0f32 for _ in 0..g.values(t)?.len()]
+        g.assign(t, zeros)?
+        let changed = g.values(model.forward(mut g, [0, 1, 2, 3], 1, 4)?)?.to_vec()
+        let moved = false
+        for i in 0..before.len() { if (before[i] - changed[i]).abs() > 1e-5f32 { moved = true } }
+        assert moved
+        let n = restore_weights(mut g, snap)?
+        assert n == snap.len()
+        let after = g.values(model.forward(mut g, [0, 1, 2, 3], 1, 4)?)?.to_vec()
+        for i in 0..before.len() { assert (before[i] - after[i]).abs() < 1e-6f32 }
+        let err = finite_diff_grad(mut g, model, [0, 1, 2, 3], [1, 2, 3, 4], 4, "tok_embeddings.weight", 0)?
+        assert err < 5e-2
+        let lr0 = warmup_cosine_lr(0, 4, 20, 0.1, 0.01)
+        let lr_end = warmup_cosine_lr(20, 4, 20, 0.1, 0.01)
+        assert lr0 < 0.1 && (lr_end - 0.01).abs() < 1e-12
+        let ignored = model.loss(mut g, [0, 1, 2, 3], [1, 2, 3, 4], 1, 4, .Some(4))?
+        assert g.item(ignored)? > 0.0
+    }
+}
+
+test "generation stops on EOS, min_new and a stop sequence, including the cached path" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(11)
+        let cfg = LlmConfig { vocab_size: 8, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+        let model = LlmModel.new(mut g, cfg)?
+        let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(0.05))?
+        let src: [u64] = [0, 1, 2, 3]
+        let tgt: [u64] = [1, 2, 3, 4]
+        for _ in 0u64..40 {
+            g.zero_grad()
+            let loss = model.loss(mut g, src, tgt, 1, 4)?
+            g.backward(loss)?
+            opt.step(mut g)?
+        }
+        let stopped = generate_with(mut g, model, [0], 6, .Greedy, GenerateOptions { eos_id: .Some(2) })?
+        assert stopped == [0, 1, 2]
+        let delayed = generate_with(mut g, model, [0], 6, .Greedy, GenerateOptions { eos_id: .Some(2), min_new: 3 })?
+        assert delayed.len() >= 4
+        let stop_seq = generate_with(mut g, model, [0], 6, .Greedy, GenerateOptions { stop: [3, 4] })?
+        assert stop_seq[stop_seq.len() - 2] == 3 && stop_seq[stop_seq.len() - 1] == 4
+        let cached = generate_cached_with(mut g, model, [0], 6, .Greedy, GenerateOptions { eos_id: .Some(2) })?
+        assert cached == [0, 1, 2]
+        let beams = beam_search(mut g, model, [0], 4, 2, 0.0, .Some(2))?
+        assert beams.len() >= 1
+        assert beams[0].0[beams[0].0.len() - 1] == 2 || beams[0].0.len() == 5
     }
 }

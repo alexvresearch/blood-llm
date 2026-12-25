@@ -188,11 +188,12 @@ pub fn LlmModel.forward(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u
 /// Mean next-token cross-entropy loss across a flattened batch of `(tokens, targets)`.
 pub fn LlmModel.loss(
     m: LlmModel, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64,
+    ignore_index: Option<u64> = .None,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
     let logits = m.forward(mut g, tokens, batch, seq)?
     let flat = g.reshape(logits, [(batch * seq).to_i64(), m.cfg.vocab_size.to_i64()])?
-    g.cross_entropy(flat, targets)?
+    g.cross_entropy(flat, targets, .None, ignore_index)?
 }
 
 /// Evaluates model perplexity `exp(cross_entropy_loss)`.
