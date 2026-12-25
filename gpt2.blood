@@ -1,0 +1,467 @@
+/// GPT-2 decoder: learned token and position embeddings, LayerNorm with bias,
+/// fused QKV attention without RoPE, tanh-GELU MLP, and a tied language-model head.
+namespace llm
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Gpt2Config {
+    pub vocab_size: u64,
+    pub d_model: u64,
+    pub n_heads: u64,
+    pub n_layers: u64,
+    pub max_seq: u64,
+    pub hidden_dim: u64 = 0,
+    pub eps: f64 = 1e-5,
+}
+
+pub fn Gpt2Config.head_dim(cfg: Gpt2Config) -> u64 fails { torch.Error } {
+    if cfg.n_heads == 0 || cfg.d_model % cfg.n_heads != 0 { fail torch.Error.BadArgument { name: "n_heads" } }
+    cfg.d_model / cfg.n_heads
+}
+
+pub fn Gpt2Config.mlp_dim(cfg: Gpt2Config) -> u64 {
+    if cfg.hidden_dim == 0 { cfg.d_model * 4 } else { cfg.hidden_dim }
+}
+
+pub fn Gpt2Config.validate(cfg: Gpt2Config) -> Gpt2Config fails { torch.Error } {
+    if cfg.vocab_size == 0 { fail torch.Error.BadArgument { name: "vocab_size" } }
+    if cfg.d_model == 0 { fail torch.Error.BadArgument { name: "d_model" } }
+    if cfg.n_layers == 0 { fail torch.Error.BadArgument { name: "n_layers" } }
+    if cfg.max_seq == 0 { fail torch.Error.BadArgument { name: "max_seq" } }
+    let _ = cfg.head_dim()?
+    if cfg.mlp_dim() == 0 { fail torch.Error.BadArgument { name: "hidden_dim" } }
+    if cfg.eps <= 0.0 { fail torch.Error.BadArgument { name: "eps" } }
+    cfg
+}
+
+priv fn json_u64_any(root: std.json.DocNode, keys: [str]) -> u64 fails { torch.Error } {
+    for key in keys {
+        if root.get(key) is .Some(n) {
+            if n.as_u64() is .Some(v) { return v }
+            if n.as_i64() is .Some(v) && v >= 0 { return v.to_u64() }
+        }
+    }
+    fail torch.Error.BadArgument { name: keys[0].clone() }
+}
+
+priv fn json_f64_any(root: std.json.DocNode, keys: [str], fallback: f64) -> f64 {
+    for key in keys {
+        if root.get(key) is .Some(n) {
+            if n.as_f64() is .Some(v) { return v }
+            if n.as_u64() is .Some(v) { return v.to_f64() }
+            if n.as_i64() is .Some(v) { return v.to_f64() }
+        }
+    }
+    fallback
+}
+
+/// Loads a GPT-2 `config.json` (`n_embd`, `n_head`, `n_layer`, `n_positions`, `n_inner`).
+pub fn Gpt2Config.load_json(text: str) -> Gpt2Config fails { torch.Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadArgument { name: "config" } }
+    let root = doc.root()
+    if !root.is_object() { fail torch.Error.BadArgument { name: "config" } }
+    let d_model = json_u64_any(root, ["n_embd", "hidden_size", "d_model"])?
+    let inner = if root.get("n_inner") is .Some(n) && !n.is_null() {
+        if n.as_u64() is .Some(v) { v } else if n.as_i64() is .Some(v) && v >= 0 { v.to_u64() } else { d_model * 4 }
+    } else { d_model * 4 }
+    Gpt2Config {
+        vocab_size: json_u64_any(root, ["vocab_size"])?,
+        d_model,
+        n_heads: json_u64_any(root, ["n_head", "num_attention_heads", "n_heads"])?,
+        n_layers: json_u64_any(root, ["n_layer", "num_hidden_layers", "n_layers"])?,
+        max_seq: json_u64_any(root, ["n_positions", "n_ctx", "max_position_embeddings", "max_seq"])?,
+        hidden_dim: inner,
+        eps: json_f64_any(root, ["layer_norm_epsilon", "layer_norm_eps", "eps"], 1e-5),
+    }.validate()?
+}
+
+pub struct Gpt2Block {
+    pub ln1_w: torch.Tensor,
+    pub ln1_b: torch.Tensor,
+    pub c_attn: torch.Linear,
+    pub c_proj: torch.Linear,
+    pub ln2_w: torch.Tensor,
+    pub ln2_b: torch.Tensor,
+    pub c_fc: torch.Linear,
+    pub mlp_proj: torch.Linear,
+}
+
+pub fn Gpt2Block.new(mut g: torch.Graph, name: str, cfg: Gpt2Config) -> Gpt2Block fails { torch.Error } {
+    let d = cfg.d_model
+    let ones: Vec<f32> = [1.0f32 for _ in 0..d]
+    let zeros: Vec<f32> = [0.0f32 for _ in 0..d]
+    Gpt2Block {
+        ln1_w: g.parameter("$name.ln_1.weight", ones.clone(), [d])?,
+        ln1_b: g.parameter("$name.ln_1.bias", zeros.clone(), [d])?,
+        c_attn: torch.Linear.new(mut g, "$name.attn.c_attn", d, 3 * d, true)?,
+        c_proj: torch.Linear.new(mut g, "$name.attn.c_proj", d, d, true)?,
+        ln2_w: g.parameter("$name.ln_2.weight", ones, [d])?,
+        ln2_b: g.parameter("$name.ln_2.bias", zeros, [d])?,
+        c_fc: torch.Linear.new(mut g, "$name.mlp.c_fc", d, cfg.mlp_dim(), true)?,
+        mlp_proj: torch.Linear.new(mut g, "$name.mlp.c_proj", cfg.mlp_dim(), d, true)?,
+    }
+}
+
+pub struct Gpt2KvCache {
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+    pub seq_len: u64,
+    pub batch: u64,
+    pub n_heads: u64,
+    pub head_dim: u64,
+    pub max_seq: u64,
+}
+
+pub fn Gpt2KvCache.new(cfg: Gpt2Config, batch: u64 = 1) -> Gpt2KvCache fails { torch.Error } {
+    let cfg = cfg.validate()?
+    let n = batch * cfg.n_heads * cfg.max_seq * cfg.head_dim()?
+    let k: Vec<Vec<f32>> = []
+    let v: Vec<Vec<f32>> = []
+    for _ in 0..cfg.n_layers {
+        k.push(Vec.filled(n, 0.0f32))
+        v.push(Vec.filled(n, 0.0f32))
+    }
+    Gpt2KvCache { k: move k, v: move v, seq_len: 0, batch, n_heads: cfg.n_heads, head_dim: cfg.head_dim()?, max_seq: cfg.max_seq }
+}
+
+pub fn Gpt2KvCache.len(c: Gpt2KvCache) -> u64 { c.seq_len }
+
+pub fn Gpt2KvCache.clear(mut c: Gpt2KvCache) { c.seq_len = 0 }
+
+priv fn gpt2_kv_off(c: Gpt2KvCache, bh: u64, t: u64, d: u64) -> u64 {
+    ((bh * c.max_seq + t) * c.head_dim) + d
+}
+
+priv fn write_gpt2_kv(mut cache: Gpt2KvCache, layer: u64, k_new: [f32], v_new: [f32], seq: u64) {
+    let old = cache.seq_len
+    let bh = cache.batch * cache.n_heads
+    for row in 0..bh {
+        for t in 0..seq {
+            for d in 0..cache.head_dim {
+                let dst = gpt2_kv_off(cache, row, old + t, d)
+                let src = ((row * seq + t) * cache.head_dim) + d
+                cache.k[layer][dst] = k_new[src]
+                cache.v[layer][dst] = v_new[src]
+            }
+        }
+    }
+}
+
+priv fn pack_gpt2_kv(cache: Gpt2KvCache, layer: u64, total: u64) -> (Vec<f32>, Vec<f32>) {
+    let bh = cache.batch * cache.n_heads
+    let k: Vec<f32> = []
+    let v: Vec<f32> = []
+    for row in 0..bh {
+        for t in 0..total {
+            for d in 0..cache.head_dim {
+                let src = gpt2_kv_off(cache, row, t, d)
+                k.push(cache.k[layer][src])
+                v.push(cache.v[layer][src])
+            }
+        }
+    }
+    (move k, move v)
+}
+
+priv fn gpt2_cached_mask(mut g: torch.Graph, batch: u64, q_len: u64, old_len: u64, total: u64) -> torch.Tensor fails { torch.Error } {
+    let v: Vec<f32> = []
+    for _ in 0..batch {
+        for i in 0..q_len {
+            let qpos = old_len + i
+            for j in 0..total { v.push(if j <= qpos { 0.0f32 } else { -std.f32.INFINITY }) }
+        }
+    }
+    g.tensor(v, [batch, 1, q_len, total])?
+}
+
+priv fn split_qkv(mut g: torch.Graph, qkv: torch.Tensor, batch: u64, seq: u64, n_heads: u64, head_dim: u64) -> (torch.Tensor, torch.Tensor, torch.Tensor) fails { torch.Error } {
+    let d = n_heads * head_dim
+    let q = g.narrow(qkv, 2, 0, d)?
+    let k = g.narrow(qkv, 2, d, d)?
+    let v = g.narrow(qkv, 2, 2 * d, d)?
+    q = g.reshape(q, [batch.to_i64(), seq.to_i64(), n_heads.to_i64(), head_dim.to_i64()])?
+    k = g.reshape(k, [batch.to_i64(), seq.to_i64(), n_heads.to_i64(), head_dim.to_i64()])?
+    v = g.reshape(v, [batch.to_i64(), seq.to_i64(), n_heads.to_i64(), head_dim.to_i64()])?
+    q = g.transpose(q, 1, 2)?
+    k = g.transpose(k, 1, 2)?
+    v = g.transpose(v, 1, 2)?
+    (q, k, v)
+}
+
+priv fn attn_out(mut g: torch.Graph, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, batch: u64, seq: u64, n_heads: u64, head_dim: u64, mask: torch.Tensor) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let scale = 1.0 / head_dim.to_f64().sqrt()
+    let kt = g.transpose(k, 2, 3)?
+    let scores = g.mul_scalar(g.matmul(q, kt)?, scale)?
+    let masked = g.add(scores, mask)?
+    let probs = g.softmax(masked, -1)?
+    let ctx = g.matmul(probs, v)?
+    let merged = g.transpose(ctx, 1, 2)?
+    g.reshape(merged, [batch.to_i64(), seq.to_i64(), (n_heads * head_dim).to_i64()])?
+}
+
+pub fn Gpt2Block.forward(b: Gpt2Block, mut g: torch.Graph, x: torch.Tensor, cfg: Gpt2Config) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
+    let batch = dims[0]
+    let seq = dims[1]
+    let hd = cfg.head_dim()?
+    let h = g.layer_norm(x, 1, .Some(b.ln1_w), .Some(b.ln1_b), cfg.eps)?
+    let qkv = b.c_attn.forward(mut g, h)?
+    let parts = split_qkv(mut g, qkv, batch, seq, cfg.n_heads, hd)?
+    let mask = g.causal_mask(seq)?
+    let mixed = attn_out(mut g, parts.0, parts.1, parts.2, batch, seq, cfg.n_heads, hd, mask)?
+    let a = b.c_proj.forward(mut g, mixed)?
+    let y = g.add(x, a)?
+    let h2 = g.layer_norm(y, 1, .Some(b.ln2_w), .Some(b.ln2_b), cfg.eps)?
+    let mid = b.c_fc.forward(mut g, h2)?
+    let act = g.gelu_tanh(mid)?
+    let ff = b.mlp_proj.forward(mut g, act)?
+    g.add(y, ff)?
+}
+
+pub fn Gpt2Block.forward_cached(b: Gpt2Block, mut g: torch.Graph, x: torch.Tensor, cfg: Gpt2Config, mut cache: Gpt2KvCache, layer: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
+    let batch = dims[0]
+    let seq = dims[1]
+    let hd = cfg.head_dim()?
+    let old = cache.seq_len
+    let total = old + seq
+    if batch != cache.batch || total > cache.max_seq { fail torch.Error.BadArgument { name: "cache" } }
+    let h = g.layer_norm(x, 1, .Some(b.ln1_w), .Some(b.ln1_b), cfg.eps)?
+    let qkv = b.c_attn.forward(mut g, h)?
+    let parts = split_qkv(mut g, qkv, batch, seq, cfg.n_heads, hd)?
+    write_gpt2_kv(mut cache, layer, g.values(parts.1)?.to_vec(), g.values(parts.2)?.to_vec(), seq)
+    let packed = pack_gpt2_kv(cache, layer, total)
+    let k_full = g.tensor(packed.0, [batch, cfg.n_heads, total, hd])?
+    let v_full = g.tensor(packed.1, [batch, cfg.n_heads, total, hd])?
+    let mask = gpt2_cached_mask(mut g, batch, seq, old, total)?
+    let mixed = attn_out(mut g, parts.0, k_full, v_full, batch, seq, cfg.n_heads, hd, mask)?
+    let a = b.c_proj.forward(mut g, mixed)?
+    let y = g.add(x, a)?
+    let h2 = g.layer_norm(y, 1, .Some(b.ln2_w), .Some(b.ln2_b), cfg.eps)?
+    let mid = b.c_fc.forward(mut g, h2)?
+    let act = g.gelu_tanh(mid)?
+    let ff = b.mlp_proj.forward(mut g, act)?
+    g.add(y, ff)?
+}
+
+pub struct Gpt2Model {
+    pub cfg: Gpt2Config,
+    pub wte: torch.Embedding,
+    pub wpe: torch.Embedding,
+    pub blocks: Vec<Gpt2Block>,
+    pub ln_f_w: torch.Tensor,
+    pub ln_f_b: torch.Tensor,
+}
+
+pub fn Gpt2Model.new(mut g: torch.Graph, cfg: Gpt2Config) -> Gpt2Model fails { torch.Error } {
+    let cfg = cfg.validate()?
+    let wte = torch.Embedding.new(mut g, "transformer.wte", cfg.vocab_size, cfg.d_model)?
+    let wpe = torch.Embedding.new(mut g, "transformer.wpe", cfg.max_seq, cfg.d_model)?
+    let blocks: Vec<Gpt2Block> = []
+    for i in 0..cfg.n_layers { blocks.push(Gpt2Block.new(mut g, "transformer.h.$i", cfg)?) }
+    let d = cfg.d_model
+    Gpt2Model {
+        cfg,
+        wte: move wte,
+        wpe: move wpe,
+        blocks: move blocks,
+        ln_f_w: g.parameter("transformer.ln_f.weight", [1.0f32 for _ in 0..d], [d])?,
+        ln_f_b: g.parameter("transformer.ln_f.bias", [0.0f32 for _ in 0..d], [d])?,
+    }
+}
+
+priv fn position_ids(batch: u64, seq: u64, offset: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for _ in 0..batch {
+        for t in 0..seq { ids.push(offset + t) }
+    }
+    move ids
+}
+
+priv fn embed_inputs(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, offset: u64) -> torch.Tensor fails { torch.Error } {
+    if seq == 0 || offset + seq > m.cfg.max_seq { fail torch.Error.BadArgument { name: "seq" } }
+    if tokens.len() != batch * seq { fail torch.Error.BadArgument { name: "tokens" } }
+    for id in tokens { if id >= m.cfg.vocab_size { fail torch.Error.BadArgument { name: "tokens" } } }
+    let tok = m.wte.forward(mut g, tokens, [batch, seq])?
+    let pos = m.wpe.forward(mut g, position_ids(batch, seq, offset), [batch, seq])?
+    g.add(tok, pos)?
+}
+
+pub fn Gpt2Model.hidden(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let x = embed_inputs(m, mut g, tokens, batch, seq, 0)?
+    for b in m.blocks { x = b.forward(mut g, x, m.cfg)? }
+    g.layer_norm(x, 1, .Some(m.ln_f_w), .Some(m.ln_f_b), m.cfg.eps)?
+}
+
+/// Logits `[batch, seq, vocab]` from the tied token embedding.
+pub fn Gpt2Model.forward(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let h = m.hidden(mut g, tokens, batch, seq)?
+    let wt = g.transpose(m.wte.weight, 0, 1)?
+    g.matmul(h, wt)?
+}
+
+pub fn Gpt2Model.forward_cached(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, mut cache: Gpt2KvCache) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if batch != cache.batch { fail torch.Error.BadArgument { name: "batch" } }
+    let offset = cache.seq_len
+    let x = embed_inputs(m, mut g, tokens, batch, seq, offset)?
+    for i in 0..m.blocks.len() { x = m.blocks[i].forward_cached(mut g, x, m.cfg, mut cache, i)? }
+    cache.seq_len = offset + seq
+    let h = g.layer_norm(x, 1, .Some(m.ln_f_w), .Some(m.ln_f_b), m.cfg.eps)?
+    let wt = g.transpose(m.wte.weight, 0, 1)?
+    g.matmul(h, wt)?
+}
+
+pub fn Gpt2Model.loss(m: Gpt2Model, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
+    let logits = m.forward(mut g, tokens, batch, seq)?
+    let flat = g.reshape(logits, [(batch * seq).to_i64(), m.cfg.vocab_size.to_i64()])?
+    g.cross_entropy(flat, targets, .None, .None)?
+}
+
+pub fn generate_gpt2(
+    mut g: torch.Graph, model: Gpt2Model, prompt: [u64], max_new: u64, strategy: Sampling, seed: u64 = 0,
+) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    generate_gpt2_with(mut g, model, prompt, max_new, strategy, GenerateOptions { seed })?
+}
+
+pub fn generate_gpt2_with(
+    mut g: torch.Graph, model: Gpt2Model, prompt: [u64], max_new: u64,
+    strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
+) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
+    if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
+    let seq = prompt.to_vec()
+    let r = std.rand.seeded(opt.seed)
+    let saved = g.grad_enabled
+    g.grad_enabled = false
+    let cache = Gpt2KvCache.new(model.cfg, 1)?
+    let logits = model.forward_cached(mut g, seq, 1, seq.len(), mut cache)?
+    let v = model.cfg.vocab_size
+    let all = g.values(logits)?
+    let raw: Vec<f64> = [all[(seq.len() - 1) * v + j].to_f64() for j in 0..v]
+    let last = apply_generate_penalties(raw, seq, opt)
+    g.clear()
+    if max_new > 0 {
+        let next = sample(last, strategy, mut r)
+        seq.push(next)
+        if !((opt.eos_id is .Some(eos) && next == eos && opt.min_new <= 1) || (sequence_ends_with(seq, opt.stop) && opt.min_new <= 1)) {
+            for step in 1..max_new {
+                let cur = [seq[seq.len() - 1]]
+                let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache)?
+                let vals = g.values(step_logits)?
+                let raw_row: Vec<f64> = [vals[j].to_f64() for j in 0..v]
+                let row = apply_generate_penalties(raw_row, seq, opt)
+                g.clear()
+                let tok = sample(row, strategy, mut r)
+                seq.push(tok)
+                if opt.eos_id is .Some(eos) && tok == eos && step + 1 >= opt.min_new { break }
+                if sequence_ends_with(seq, opt.stop) && step + 1 >= opt.min_new { break }
+            }
+        }
+    }
+    g.grad_enabled = saved
+    move seq
+}
+
+/// Next-token training loop for the GPT-2 decoder.
+pub fn train_gpt2_steps(
+    mut g: torch.Graph, model: Gpt2Model, ids: [u64], seq: u64, cfg: TrainConfig = TrainConfig {},
+) -> Vec<f64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let windows = token_windows_strided(ids, seq, if cfg.stride == 0 { 1 } else { cfg.stride })?
+    if windows.len() == 0 { fail torch.Error.BadArgument { name: "windows" } }
+    let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr), .Some(cfg.weight_decay))?
+    let losses: Vec<f64> = []
+    let accum = if cfg.accum == 0 { 1 } else { cfg.accum }
+    for step in 0..cfg.steps {
+        if step % accum == 0 { g.zero_grad() }
+        let pair = windows[step % windows.len()]
+        opt.lr = warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr)
+        let loss = model.loss(mut g, pair.0.clone(), pair.1.clone(), 1, seq)?
+        losses.push(g.item(loss)?)
+        let scaled = if accum == 1 { loss } else { g.mul_scalar(loss, 1.0 / accum.to_f64())? }
+        g.backward(scaled)?
+        if (step + 1) % accum == 0 || step + 1 == cfg.steps {
+            if cfg.clip > 0.0 {
+                let params = g.parameters()
+                let _ = g.clip_grad_norm(params, cfg.clip)?
+            }
+            opt.step(mut g)?
+        }
+    }
+    move losses
+}
+
+priv fn transpose2_gpt2(data: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out: Vec<f32> = [0.0f32 for _ in 0..rows * cols]
+    for r in 0..rows {
+        for c in 0..cols { out[c * rows + r] = data[r * cols + c] }
+    }
+    move out
+}
+
+priv fn is_gpt2_conv_weight(name: str) -> bool {
+    name.ends_with("attn.c_attn.weight") || name.ends_with("attn.c_proj.weight")
+        || name.ends_with("mlp.c_fc.weight") || name.ends_with("mlp.c_proj.weight")
+}
+
+priv fn is_gpt2_buffer(name: str) -> bool {
+    // Hugging Face stores the causal mask as `h.N.attn.bias`. Do not treat `c_attn.bias` as a buffer:
+    // that name also ends with the letters `attn.bias`.
+    name.contains("attn.masked_bias") || name.ends_with(".attn.bias")
+}
+
+/// Assigns GPT-2 tensors onto a `Gpt2Model` graph.
+/// When `hf_layout` is true, Conv1D weights are treated as Hugging Face `[in, out]` and transposed, including square matrices.
+pub fn load_gpt2_tensors(mut g: torch.Graph, tensors: [NamedTensor], strict: bool = true, hf_layout: bool = true) -> u64 fails { torch.Error } {
+    let loaded: u64 = 0
+    for t in tensors {
+        if is_gpt2_buffer(t.name) { continue }
+        let found = false
+        for name in g.names() { if name == t.name { found = true } }
+        if !found {
+            if strict { fail torch.Error.BadFile { reason: "no parameter named ${t.name}" } }
+            continue
+        }
+        let param = g.named(t.name)?
+        let shape = g.shape(param)?.to_vec()
+        let data = t.data.clone()
+        let incoming = t.shape.clone()
+        if hf_layout && is_gpt2_conv_weight(t.name) && incoming.len() == 2 {
+            data = transpose2_gpt2(t.data, incoming[0], incoming[1])
+            incoming = [incoming[1], incoming[0]]
+        }
+        if shape != incoming { fail torch.Error.Shape { left: move shape, right: incoming } }
+        if data.len() != numel(shape) { fail torch.Error.BadFile { reason: "tensor size" } }
+        g.assign(param, data)?
+        loaded += 1
+    }
+    if strict && loaded != g.names().len() { fail torch.Error.BadFile { reason: "parameters are missing" } }
+    loaded
+}
+
+pub fn load_gpt2_checkpoint_bytes(mut g: torch.Graph, file: [u8], strict: bool = true, hf_layout: bool = true) -> u64 fails { torch.Error } {
+    load_gpt2_tensors(mut g, unpack_safetensors(file)?, strict, hf_layout)?
+}
+
+/// Packs the current GPT-2 graph as Hugging Face Conv1D safetensors (`[in, out]`).
+pub fn save_gpt2_hf_bytes(g: torch.Graph) -> Vec<u8> fails { torch.Error } {
+    let names: Vec<str> = []
+    let shapes: Vec<Vec<u64>> = []
+    let tensors: Vec<Vec<f32>> = []
+    for name in g.names() {
+        let t = g.named(name)?
+        let shape = g.shape(t)?.to_vec()
+        let data = g.values(t)?.to_vec()
+        if is_gpt2_conv_weight(name) && shape.len() == 2 {
+            names.push(name.clone())
+            shapes.push([shape[1], shape[0]])
+            tensors.push(transpose2_gpt2(data, shape[0], shape[1]))
+        } else {
+            names.push(name.clone())
+            shapes.push(move shape)
+            tensors.push(move data)
+        }
+    }
+    pack_safetensors(names, shapes, tensors)?
+}

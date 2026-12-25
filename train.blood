@@ -3,13 +3,19 @@ namespace llm
 
 /// Builds `(src, tgt)` windows of length `seq` from a token stream. Each target is the next token.
 pub fn token_windows(ids: [u64], seq: u64) -> Vec<(Vec<u64>, Vec<u64>)> fails { torch.Error } {
+    token_windows_strided(ids, seq, 1)?
+}
+
+/// Same as `token_windows`, advancing by `stride` tokens between windows.
+pub fn token_windows_strided(ids: [u64], seq: u64, stride: u64) -> Vec<(Vec<u64>, Vec<u64>)> fails { torch.Error } {
     if seq == 0 { fail torch.Error.BadArgument { name: "seq" } }
+    if stride == 0 { fail torch.Error.BadArgument { name: "stride" } }
     if ids.len() <= seq { fail torch.Error.BadArgument { name: "ids" } }
     let out: Vec<(Vec<u64>, Vec<u64>)> = []
     let i: u64 = 0
     while i + seq < ids.len() {
         out.push((ids[i..i + seq].to_vec(), ids[i + 1..i + seq + 1].to_vec()))
-        i += 1
+        i += stride
     }
     move out
 }
@@ -33,30 +39,114 @@ pub struct TrainConfig {
     pub clip: f64 = 1.0,
     pub warmup: u64 = 0,
     pub min_lr: f64 = 0.0,
+    pub weight_decay: f64 = 0.01,
+    pub accum: u64 = 1,
+    pub stride: u64 = 1,
+    pub batch: u64 = 1,
+}
+
+priv fn pack_window_batch(windows: [(Vec<u64>, Vec<u64>)], at: u64, batch: u64, seq: u64) -> (Vec<u64>, Vec<u64>) {
+    let src: Vec<u64> = []
+    let tgt: Vec<u64> = []
+    for b in 0..batch {
+        let pair = windows[(at + b) % windows.len()]
+        for i in 0..seq {
+            src.push(pair.0[i])
+            tgt.push(pair.1[i])
+        }
+    }
+    (move src, move tgt)
 }
 
 /// Trains `model` on sliding next-token windows and returns the loss after each step.
+/// `accum` micro-batches accumulate gradients before each optimizer step. `batch` packs that many windows.
 pub fn train_steps(
     mut g: torch.Graph, model: LlmModel, ids: [u64], seq: u64, cfg: TrainConfig = TrainConfig {},
 ) -> Vec<f64> needs { blas.Blas } fails { torch.Error, blas.Error } {
-    let windows = token_windows(ids, seq)?
+    let stride = if cfg.stride == 0 { 1 } else { cfg.stride }
+    let windows = token_windows_strided(ids, seq, stride)?
     if windows.len() == 0 { fail torch.Error.BadArgument { name: "windows" } }
-    let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr))?
+    let batch = if cfg.batch == 0 { 1 } else { cfg.batch }
+    let accum = if cfg.accum == 0 { 1 } else { cfg.accum }
+    let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr), .Some(cfg.weight_decay))?
     let losses: Vec<f64> = []
     for step in 0..cfg.steps {
-        let pair = windows[step % windows.len()]
-        let src = pair.0.clone()
-        let tgt = pair.1.clone()
+        if step % accum == 0 { g.zero_grad() }
+        let packed = pack_window_batch(windows, step * batch, batch, seq)
         opt.lr = warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr)
-        g.zero_grad()
-        let loss = model.loss(mut g, src, tgt, 1, seq)?
+        let loss = model.loss(mut g, packed.0, packed.1, batch, seq)?
         losses.push(g.item(loss)?)
-        g.backward(loss)?
-        if cfg.clip > 0.0 {
-            let params = g.parameters()
-            let _ = g.clip_grad_norm(params, cfg.clip)?
+        let scaled = if accum == 1 { loss } else { g.mul_scalar(loss, 1.0 / accum.to_f64())? }
+        g.backward(scaled)?
+        if (step + 1) % accum == 0 || step + 1 == cfg.steps {
+            if cfg.clip > 0.0 {
+                let params = g.parameters()
+                let _ = g.clip_grad_norm(params, cfg.clip)?
+            }
+            opt.step(mut g)?
         }
-        opt.step(mut g)?
+    }
+    move losses
+}
+
+/// Mean next-token loss over sliding windows. Does not update weights.
+pub fn eval_loss(
+    mut g: torch.Graph, model: LlmModel, ids: [u64], seq: u64, stride: u64 = 1,
+) -> f64 needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let windows = token_windows_strided(ids, seq, if stride == 0 { 1 } else { stride })?
+    if windows.len() == 0 { fail torch.Error.BadArgument { name: "windows" } }
+    let saved = g.grad_enabled
+    g.grad_enabled = false
+    let sum: f64 = 0.0
+    for pair in windows {
+        sum += g.item(model.loss(mut g, pair.0.clone(), pair.1.clone(), 1, seq)?)?
+        g.clear()
+    }
+    g.grad_enabled = saved
+    sum / windows.len().to_f64()
+}
+
+/// Pads each row to `seq` with `pad_id` and trains with a keep-mask so pad positions do not contribute to the loss.
+pub fn train_padded_rows(
+    mut g: torch.Graph, model: LlmModel, rows: [Vec<u64>], seq: u64, pad_id: u64, cfg: TrainConfig = TrainConfig {},
+) -> Vec<f64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if seq < 2 { fail torch.Error.BadArgument { name: "seq" } }
+    if rows.len() == 0 { fail torch.Error.BadArgument { name: "rows" } }
+    let batch = rows.len()
+    let src: Vec<u64> = []
+    let tgt: Vec<u64> = []
+    let mask: Vec<u64> = []
+    for row in rows {
+        if row.len() < 2 { fail torch.Error.BadArgument { name: "rows" } }
+        let n = std.num.min(row.len() - 1, seq)
+        for i in 0..n {
+            src.push(row[i])
+            tgt.push(row[i + 1])
+            mask.push(1)
+        }
+        for _ in n..seq {
+            src.push(pad_id)
+            tgt.push(pad_id)
+            mask.push(0)
+        }
+    }
+    let accum = if cfg.accum == 0 { 1 } else { cfg.accum }
+    let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr), .Some(cfg.weight_decay))?
+    let losses: Vec<f64> = []
+    for step in 0..cfg.steps {
+        if step % accum == 0 { g.zero_grad() }
+        opt.lr = warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr)
+        let loss = model.loss_masked(mut g, src.clone(), tgt.clone(), batch, seq, mask.clone())?
+        losses.push(g.item(loss)?)
+        let scaled = if accum == 1 { loss } else { g.mul_scalar(loss, 1.0 / accum.to_f64())? }
+        g.backward(scaled)?
+        if (step + 1) % accum == 0 || step + 1 == cfg.steps {
+            if cfg.clip > 0.0 {
+                let params = g.parameters()
+                let _ = g.clip_grad_norm(params, cfg.clip)?
+            }
+            opt.step(mut g)?
+        }
     }
     move losses
 }

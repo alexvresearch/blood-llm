@@ -21,6 +21,26 @@ pub struct GenerateOptions {
     pub min_new: u64 = 0,
     pub stop: Vec<u64> = [],
     pub window: u64 = 0,
+    pub logit_bias: Vec<(u64, f64)> = [],
+    pub no_repeat_ngram: u64 = 0,
+}
+
+/// Bans tokens that would repeat an n-gram already present in `seq`. `n == 0` leaves logits unchanged.
+pub fn apply_no_repeat_ngram(logits: [f64], seq: [u64], n: u64) -> Vec<f64> {
+    let out = logits.to_vec()
+    if n < 2 || seq.len() + 1 < n { return move out }
+    let prefix_len = n - 1
+    if seq.len() < prefix_len { return move out }
+    let start = seq.len() - prefix_len
+    for i in 0..seq.len() - n + 1 {
+        let same = true
+        for k in 0..prefix_len { if seq[i + k] != seq[start + k] { same = false } }
+        if same {
+            let banned = seq[i + prefix_len]
+            if banned < out.len() { out[banned] = -1.0e30 }
+        }
+    }
+    move out
 }
 
 /// Scales logits of previously generated tokens down by `penalty` (>= 1.0).
@@ -212,7 +232,52 @@ pub fn sequence_ends_with(seq: [u64], stop: [u64]) -> bool {
 pub fn apply_generate_penalties(logits: [f64], seen: [u64], opt: GenerateOptions) -> Vec<f64> {
     let a = apply_repetition_penalty(logits, seen, opt.repetition_penalty)
     let b = apply_frequency_penalty(a, seen, opt.frequency_penalty)
-    apply_presence_penalty(b, seen, opt.presence_penalty)
+    let c = apply_presence_penalty(b, seen, opt.presence_penalty)
+    let d = apply_logit_bias(c, opt.logit_bias)
+    apply_no_repeat_ngram(d, seen, opt.no_repeat_ngram)
+}
+
+/// Generates from several prompts of equal length with one batched forward per step.
+pub fn generate_batch(
+    mut g: torch.Graph, model: LlmModel, prompts: [Vec<u64>], max_new: u64,
+    strategy: Sampling, opt: GenerateOptions = GenerateOptions {},
+) -> Vec<Vec<u64>> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if prompts.len() == 0 { fail torch.Error.BadArgument { name: "prompts" } }
+    let width = prompts[0].len()
+    if width == 0 { fail torch.Error.BadArgument { name: "prompt" } }
+    for row in prompts { if row.len() != width { fail torch.Error.BadArgument { name: "prompts" } } }
+    let batch = prompts.len()
+    let seqs: Vec<Vec<u64>> = [row.clone() for row in prompts]
+    let done: Vec<bool> = [false for _ in 0..batch]
+    let r = std.rand.seeded(opt.seed)
+    let saved = g.grad_enabled
+    g.grad_enabled = false
+    let v = model.cfg.vocab_size
+    for step in 0..max_new {
+        let live = false
+        for flag in done { if !flag { live = true } }
+        if !live { break }
+        let cur_len = seqs[0].len()
+        let start = if cur_len > model.cfg.max_seq { cur_len - model.cfg.max_seq } else { 0 }
+        let clen = cur_len - start
+        let flat: Vec<u64> = []
+        for row in seqs {
+            for t in start..cur_len { flat.push(row[t]) }
+        }
+        let logits_t = model.forward(mut g, flat, batch, clen)?
+        let all = g.values(logits_t)?.to_vec()
+        g.clear()
+        for b in 0..batch {
+            if done[b] { seqs[b].push(seqs[b][seqs[b].len() - 1]); continue }
+            let raw: Vec<f64> = [all[(b * clen + clen - 1) * v + j].to_f64() for j in 0..v]
+            let last = apply_generate_penalties(raw, seqs[b], opt)
+            let tok = sample(last, strategy, mut r)
+            seqs[b].push(tok)
+            if stopped(seqs[b], prompts[b].len(), opt, step + 1) { done[b] = true }
+        }
+    }
+    g.grad_enabled = saved
+    move seqs
 }
 
 priv fn stopped(seq: [u64], prompt_len: u64, opt: GenerateOptions, produced: u64) -> bool {

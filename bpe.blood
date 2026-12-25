@@ -1024,3 +1024,53 @@ priv fn find_vocab(vocab: [Vec<u8>], piece: [u8]) -> u64 fails { torch.Error } {
     let .Some(id) = find_vocab_opt(vocab, piece) else { fail torch.Error.BadArgument { name: "vocab" } }
     id
 }
+
+priv fn config_token_name(node: std.json.DocNode) -> str {
+    if node.as_str() is .Some(s) { return s.clone() }
+    if node.get("content") is .Some(c) && c.as_str() is .Some(s) { return s.clone() }
+    ""
+}
+
+priv fn lookup_token_id(tok: BpeTokenizer, name: str) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    let bytes = std.bytes.of_str(name)
+    for item in tok.added {
+        if item.bytes.len() == bytes.len() {
+            let same = true
+            for i in 0..bytes.len() { if item.bytes[i] != bytes[i] { same = false } }
+            if same { return .Some(item.id) }
+        }
+    }
+    find_vocab_opt(tok.vocab, bytes)
+}
+
+/// Applies Hugging Face `tokenizer_config.json` special-token names and `add_bos_token` / `add_eos_token`.
+pub fn BpeTokenizer.apply_tokenizer_config(tok: BpeTokenizer, text: str) -> BpeTokenizer fails { torch.Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadArgument { name: "tokenizer_config" } }
+    let root = doc.root()
+    if !root.is_object() { fail torch.Error.BadArgument { name: "tokenizer_config" } }
+    let special = tok.special
+    if root.get("bos_token") is .Some(n) {
+        if lookup_token_id(tok, config_token_name(n)) is .Some(id) { special.bos = .Some(id) }
+    }
+    if root.get("eos_token") is .Some(n) {
+        if lookup_token_id(tok, config_token_name(n)) is .Some(id) { special.eos = .Some(id) }
+    }
+    if root.get("pad_token") is .Some(n) {
+        if lookup_token_id(tok, config_token_name(n)) is .Some(id) { special.pad = .Some(id) }
+    }
+    if root.get("unk_token") is .Some(n) {
+        if lookup_token_id(tok, config_token_name(n)) is .Some(id) { special.unk = .Some(id) }
+    }
+    let post_bos = tok.post_bos
+    let post_eos = tok.post_eos
+    if root.get("add_bos_token") is .Some(v) { post_bos = v.as_bool() ?? post_bos }
+    if root.get("add_eos_token") is .Some(v) { post_eos = v.as_bool() ?? post_eos }
+    BpeTokenizer {
+        merges: tok.merges.clone(), vocab: tok.vocab.clone(), special, split_words: tok.split_words, added: tok.added.clone(),
+        lowercase: tok.lowercase, byte_level: tok.byte_level, gpt2_regex: tok.gpt2_regex,
+        add_prefix_space: tok.add_prefix_space, whitespace_split: tok.whitespace_split,
+        nfc: tok.nfc, strip: tok.strip, strip_prefix_space: tok.strip_prefix_space,
+        post_bos, post_eos, replacements: tok.replacements.clone(),
+    }
+}

@@ -692,3 +692,108 @@ test "RoPE and a sliding window continue past the precomputed max_seq table" {
         assert out.len() == 11
     }
 }
+
+test "GPT-2 decoder forward is causal and the loss is positive" {
+    provide { blas.Ref } {
+        let cfg = Gpt2Config.load_json("{\"vocab_size\":16,\"n_embd\":8,\"n_head\":2,\"n_layer\":2,\"n_positions\":8,\"n_inner\":16,\"layer_norm_epsilon\":1e-5}")?
+        assert cfg.d_model == 8 && cfg.n_heads == 2 && cfg.n_layers == 2 && cfg.hidden_dim == 16
+        let g = torch.Graph.new(23)
+        let model = Gpt2Model.new(mut g, cfg)?
+        let logits = model.forward(mut g, [1, 2, 3], 1, 3)?
+        assert g.shape(logits)? == [1, 3, 16]
+        let base = g.values(logits)?.to_vec()
+        let changed = g.values(model.forward(mut g, [1, 2, 4], 1, 3)?)?.to_vec()
+        for i in 0..32 { assert (base[i] - changed[i]).abs() < 1e-5f32 }
+        let last_diff = false
+        for i in 32..48 { if (base[i] - changed[i]).abs() > 1e-5f32 { last_diff = true } }
+        assert last_diff
+        let loss = g.item(model.loss(mut g, [1, 2, 3], [2, 3, 4], 1, 3)?)?
+        assert loss > 0.0
+        let gen = generate_gpt2(mut g, model, [1, 2], 3, .Greedy)?
+        assert gen.len() == 5
+    }
+}
+
+test "GPT-2 KV cache matches the full decoder forward" {
+    provide { blas.Ref } {
+        let cfg = Gpt2Config { vocab_size: 16, d_model: 8, n_heads: 2, n_layers: 2, max_seq: 8, hidden_dim: 16 }
+        let g = torch.Graph.new(23)
+        let model = Gpt2Model.new(mut g, cfg)?
+        let base = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        let cache = Gpt2KvCache.new(cfg, 1)?
+        let pre = g.values(model.forward_cached(mut g, [1, 2], 1, 2, mut cache)?)?.to_vec()
+        let step = g.values(model.forward_cached(mut g, [3], 1, 1, mut cache)?)?.to_vec()
+        for i in 0..16 { assert (pre[16 + i] - base[16 + i]).abs() < 1e-4f32 }
+        for i in 0..16 { assert (step[i] - base[32 + i]).abs() < 1e-4f32 }
+        assert cache.len() == 3
+    }
+}
+
+test "GPT-2 Hugging Face Conv1D checkpoint round-trips through the decoder" {
+    provide { blas.Ref } {
+        let cfg = Gpt2Config { vocab_size: 16, d_model: 8, n_heads: 2, n_layers: 2, max_seq: 8, hidden_dim: 16 }
+        let g = torch.Graph.new(23)
+        let model = Gpt2Model.new(mut g, cfg)?
+        let base = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        let packed = save_gpt2_hf_bytes(g)?
+        let g2 = torch.Graph.new(29)
+        let model2 = Gpt2Model.new(mut g2, cfg)?
+        let n = load_gpt2_checkpoint_bytes(mut g2, packed, true, true)?
+        assert n == g.names().to_vec().len()
+        let loaded = g2.values(model2.forward(mut g2, [1, 2, 3], 1, 3)?)?.to_vec()
+        for i in 0..base.len() { assert (base[i] - loaded[i]).abs() < 1e-5f32 }
+        let trained = train_gpt2_steps(mut g, model, [0, 1, 2, 3, 4, 5], 4, TrainConfig { steps: 12, lr: 0.05, clip: 1.0 })?
+        assert trained.len() == 12
+        assert trained[trained.len() - 1] < trained[0]
+    }
+}
+
+test "logit bias and no-repeat n-grams change greedy generation" {
+    let banned = apply_no_repeat_ngram([3.0, 2.0, 1.0], [0, 1, 0], 2)
+    assert banned[1] < -1.0e20
+    assert greedy_sample(banned) == 0
+    let biased = apply_generate_penalties([1.0, 1.0, 0.0], [0], GenerateOptions { logit_bias: [(1, 4.0)] })
+    assert greedy_sample(biased) == 1
+    provide { blas.Ref } {
+        let g = torch.Graph.new(5)
+        let cfg = LlmConfig { vocab_size: 8, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+        let model = LlmModel.new(mut g, cfg)?
+        let plain = generate_with(mut g, model, [0, 1], 3, .Greedy)?
+        let forced = generate_with(mut g, model, [0, 1], 1, .Greedy, GenerateOptions { logit_bias: [(7, 50.0)] })?
+        assert forced[forced.len() - 1] == 7
+        let batch = generate_batch(mut g, model, [[0, 1], [0, 1]], 3, .Greedy)?
+        assert batch.len() == 2
+        assert batch[0] == plain
+        assert batch[1] == plain
+        let gpt_cfg = Gpt2Config { vocab_size: 8, d_model: 8, n_heads: 2, n_layers: 1, max_seq: 8, hidden_dim: 16 }
+        let gg = torch.Graph.new(8)
+        let gpt = Gpt2Model.new(mut gg, gpt_cfg)?
+        let gpt_forced = generate_gpt2_with(mut gg, gpt, [0, 1], 1, .Greedy, GenerateOptions { logit_bias: [(6, 50.0)] })?
+        assert gpt_forced[gpt_forced.len() - 1] == 6
+    }
+}
+
+test "trainer accumulation, eval loss, padded rows and tokenizer_config specials" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(11)
+        let cfg = LlmConfig { vocab_size: 8, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+        let model = LlmModel.new(mut g, cfg)?
+        let before = eval_loss(mut g, model, [0, 1, 2, 3, 4, 5], 4)?
+        let losses = train_steps(mut g, model, [0, 1, 2, 3, 4, 5], 4, TrainConfig { steps: 16, lr: 0.05, clip: 1.0, accum: 2, batch: 2, stride: 1, weight_decay: 0.01 })?
+        assert losses.len() == 16
+        let after = eval_loss(mut g, model, [0, 1, 2, 3, 4, 5], 4)?
+        assert after < before
+        let padded = train_padded_rows(mut g, model, [[0, 1, 2, 3], [4, 5, 6]], 4, 7, TrainConfig { steps: 4, lr: 0.05, clip: 1.0 })?
+        assert padded.len() == 4
+        let strided = token_windows_strided([0, 1, 2, 3, 4, 5, 6], 3, 2)?
+        assert strided.len() == 2
+        let tok = BpeTokenizer.from_merges([])?.with_special(true, true, true, false)
+        let configured = tok.apply_tokenizer_config("{\"bos_token\":\"<bos>\",\"eos_token\":\"<eos>\",\"pad_token\":\"<pad>\",\"add_bos_token\":true,\"add_eos_token\":true}")?
+        assert configured.post_bos && configured.post_eos
+        let ids = configured.encode("ab")
+        let .Some(bos) = configured.special.bos else { fail torch.Error.BadArgument { name: "bos" } }
+        let .Some(eos) = configured.special.eos else { fail torch.Error.BadArgument { name: "eos" } }
+        assert ids[0] == bos
+        assert ids[ids.len() - 1] == eos
+    }
+}

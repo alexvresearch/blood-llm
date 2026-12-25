@@ -2,16 +2,18 @@
 
 Decoder-only language-model building blocks on [`torch`](https://github.com/alexvresearch/blood-torch):
 
-- byte-level BPE: train, word-split train, encode/decode, pad batches, save/load, Hugging Face `tokenizer.json` vocab/merges/added tokens, Lowercase, ByteLevel regex, prefix space and whitespace splits
+- byte-level BPE: train, word-split train, encode/decode, pad batches, save/load, Hugging Face `tokenizer.json` vocab/merges/added tokens, Lowercase, NFC Latin composition, Replace, Strip, ByteLevel regex, prefix space, whitespace splits, ByteLevel prefix-space decode, TemplateProcessing BOS/EOS, and `tokenizer_config.json` specials
 - RoPE with interleaved or half-split pairs, position offset, linear scale, NTK base scaling, and positions past the precomputed table
-- RMSNorm, SwiGLU, grouped-query / multi-query / multi-head attention
+- Llama-style decoder: RMSNorm, SwiGLU, grouped-query / multi-query / multi-head attention
+- GPT-2 decoder: learned token and position embeddings, LayerNorm with bias, fused QKV, tanh GELU, tied head, KV cache, and Hugging Face Conv1D `[in, out]` load including square `c_proj`
 - causal padding masks for ragged batches, including the cached path
 - KV cache with preallocated buffers, pad keys and an optional sliding window
 - greedy, temperature, top-k, top-p, min-p, typical and top-k+top-p sampling
-- repetition, frequency and presence penalties, logit bias, EOS, `min_new` and stop sequences
+- repetition, frequency and presence penalties, logit bias, no-repeat n-grams, EOS, `min_new` and stop sequences
+- batched greedy/sampled generation for equal-length prompts
 - beam search with optional KV cache and length penalty
 - next-token loss (optional ignore index), perplexity, tied embeddings, weight snapshots
-- sliding-window AdamW training, warmup-cosine learning rates, gradient clipping, finite-difference checks
+- sliding-window AdamW training with weight decay, gradient accumulation, window stride, packed batches, pad-aware rows, eval loss, warmup-cosine learning rates, gradient clipping and finite-difference checks
 - config JSON, native and sharded safetensors, Hugging Face Llama names, GPT-2 fused `c_attn` split, and F16/BF16/F64 tensor reads
 
 Depends on `torch` and `blas`. MIT license is in `LICENSE`.
@@ -43,7 +45,7 @@ Timings from one WSL Debian run are in `BENCH.md`. They are measurements, not a 
 ## Gaps
 
 - no GPU, no paged or multi-user serving cache
-- the tokenizer pipeline covers Lowercase, ByteLevel, GPT-2-style splits, prefix space and whitespace; it is not a full Unicode normalizer or SentencePiece stack
-- GPT-2 `c_attn` is split and Conv1D weights are transposed, but this decoder is RMSNorm/SwiGLU/RoPE, so a GPT-2 checkpoint is not a drop-in architecture match
+- the tokenizer pipeline covers a useful Hugging Face subset; it is not a full Unicode normalizer or SentencePiece stack
+- the GPT-2 path is a real LayerNorm/GELU/learned-position decoder, but dropout, a downloaded GPT-2 checkpoint, and sharded GPT-2 directory load are not covered
 - the trainer is a single-process next-token loop, not distributed training
 - the reference is NumPy, not PyTorch: this machine has no PyTorch install
