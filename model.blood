@@ -232,25 +232,26 @@ pub fn LlmModel.forward_masked(
 pub fn LlmModel.loss(
     m: LlmModel, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64,
     ignore_index: Option<u64> = .None,
+    label_smoothing: f64 = 0.0,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
-    m.loss_masked(mut g, tokens, targets, batch, seq, [], ignore_index)?
+    m.loss_masked(mut g, tokens, targets, batch, seq, [], ignore_index, label_smoothing)?
 }
 
 /// Next-token loss for a ragged batch. Positions with `mask == 0` are ignored.
 /// When `ignore_index` is unset, ignored targets are rewritten to `vocab_size`.
 pub fn LlmModel.loss_masked(
     m: LlmModel, mut g: torch.Graph, tokens: [u64], targets: [u64], batch: u64, seq: u64,
-    mask: [u64], ignore_index: Option<u64> = .None,
+    mask: [u64], ignore_index: Option<u64> = .None, label_smoothing: f64 = 0.0,
 ) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
     if targets.len() != batch * seq { fail torch.Error.BadArgument { name: "targets" } }
     if mask.len() != 0 && mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
     let logits = if mask.len() == 0 { m.forward(mut g, tokens, batch, seq)? } else { m.forward_masked(mut g, tokens, batch, seq, mask)? }
     let flat = g.reshape(logits, [(batch * seq).to_i64(), m.cfg.vocab_size.to_i64()])?
-    if mask.len() == 0 { return g.cross_entropy(flat, targets, .None, ignore_index)? }
+    if mask.len() == 0 { return g.cross_entropy(flat, targets, .None, ignore_index, label_smoothing)? }
     let ign = if ignore_index is .Some(v) { v } else { m.cfg.vocab_size }
     let used: Vec<u64> = [if mask[i] == 0 { ign } else { targets[i] } for i in 0..targets.len()]
-    g.cross_entropy(flat, used, .None, .Some(ign))?
+    g.cross_entropy(flat, used, .None, .Some(ign), label_smoothing)?
 }
 
 /// Evaluates model perplexity `exp(cross_entropy_loss)`.

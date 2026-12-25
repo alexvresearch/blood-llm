@@ -240,7 +240,9 @@ pub fn generate_cached_with(
     let seq = prompt.to_vec()
     let r = std.rand.seeded(opt.seed)
     let saved = g.grad_enabled
+    let saved_train = g.training
     g.grad_enabled = false
+    g.training = false
     let cache = KvCache.new(model.cfg, 1, window)
     let v = model.cfg.vocab_size
     let plen = seq.len()
@@ -283,6 +285,8 @@ pub fn generate_cached_with(
         }
     }
     g.grad_enabled = saved
+    g.training = saved_train
+    if opt.skip_prompt { return seq[prompt.len()..seq.len()].to_vec() }
     move seq
 }
 
@@ -296,7 +300,9 @@ pub fn beam_search_cached(
     if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
     if max_new == 0 { return [(prompt.to_vec(), 0.0)] }
     let saved = g.grad_enabled
+    let saved_train = g.training
     g.grad_enabled = false
+    g.training = false
     let v = model.cfg.vocab_size
     let prompt_len = prompt.len()
     let caches: Vec<KvCache> = []
@@ -378,5 +384,6 @@ pub fn beam_search_cached(
     }
     if finished.len() > num_beams { finished = finished[0..num_beams].to_vec() }
     g.grad_enabled = saved
+    g.training = saved_train
     move finished
 }

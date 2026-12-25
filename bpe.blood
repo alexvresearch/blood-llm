@@ -36,6 +36,15 @@ pub struct BpeTokenizer {
     pub post_bos: bool = false,
     pub post_eos: bool = false,
     pub replacements: Vec<(str, str)> = [],
+    pub prepend: str = "",
+    pub metaspace: bool = false,
+    pub split_digits: bool = false,
+    pub max_length: u64 = 0,
+    pub truncation_left: bool = false,
+    pub strip_decode: bool = false,
+    pub decode_replacements: Vec<(str, str)> = [],
+    pub strip_accents: bool = false,
+    pub byte_fallback: bool = false,
 }
 
 pub fn BpeTokenizer.vocab_size(tok: BpeTokenizer) -> u64 { tok.vocab.len() }
@@ -216,6 +225,10 @@ pub fn BpeTokenizer.with_special(tok: BpeTokenizer, bos: bool = true, eos: bool 
         add_prefix_space: tok.add_prefix_space, whitespace_split: tok.whitespace_split,
         nfc: tok.nfc, strip: tok.strip, strip_prefix_space: tok.strip_prefix_space,
         post_bos: tok.post_bos, post_eos: tok.post_eos, replacements: tok.replacements.clone(),
+        prepend: tok.prepend.clone(), metaspace: tok.metaspace, split_digits: tok.split_digits,
+        max_length: tok.max_length, truncation_left: tok.truncation_left, strip_decode: tok.strip_decode,
+        decode_replacements: tok.decode_replacements.clone(),
+        strip_accents: tok.strip_accents, byte_fallback: tok.byte_fallback,
     }
 }
 
@@ -424,12 +437,154 @@ priv fn encode_piece_list(tok: BpeTokenizer, pieces: [Vec<u8>]) -> Vec<u64> {
     move ids
 }
 
+priv fn metaspace_text(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) {
+        if b == 32 {
+            out.push(226); out.push(150); out.push(129)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn latin_base(cp: u32) -> u32 {
+    if cp >= 192 && cp <= 197 { return 65 }
+    if cp == 199 { return 67 }
+    if cp >= 200 && cp <= 203 { return 69 }
+    if cp >= 204 && cp <= 207 { return 73 }
+    if cp == 209 { return 78 }
+    if cp >= 210 && cp <= 214 { return 79 }
+    if cp >= 217 && cp <= 220 { return 85 }
+    if cp == 221 { return 89 }
+    if cp >= 224 && cp <= 229 { return 97 }
+    if cp == 231 { return 99 }
+    if cp >= 232 && cp <= 235 { return 101 }
+    if cp >= 236 && cp <= 239 { return 105 }
+    if cp == 241 { return 110 }
+    if cp >= 242 && cp <= 246 { return 111 }
+    if cp >= 249 && cp <= 252 { return 117 }
+    if cp == 253 || cp == 255 { return 121 }
+    cp
+}
+
+priv fn strip_latin_accents(text: str) -> str {
+    let cps = utf8_cps(std.bytes.of_str(text))
+    let out: Vec<u8> = []
+    for cp in cps {
+        if (cp >= 0x300 && cp <= 0x36F) { continue }
+        for b in cp_utf8(latin_base(cp)) { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_digit_pieces(pieces: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for piece in pieces {
+        let all_digits = piece.len() > 0
+        for b in piece { if b < 48 || b > 57 { all_digits = false } }
+        if all_digits && piece.len() > 1 {
+            for b in piece { out.push([b]) }
+        } else {
+            out.push(piece.clone())
+        }
+    }
+    move out
+}
+
 priv fn normalize_text(tok: BpeTokenizer, text: str) -> str {
     let norm = apply_replacements(text, tok.replacements)
     if tok.nfc { norm = nfc_latin(norm) }
+    if tok.strip_accents { norm = strip_latin_accents(norm) }
     if tok.strip { norm = strip_text(norm) }
     if tok.lowercase { norm = ascii_lower(norm) }
+    if tok.prepend.len() > 0 { norm = "${tok.prepend}$norm" }
+    if tok.metaspace { norm = metaspace_text(norm) }
     move norm
+}
+
+priv fn encode_body(tok: BpeTokenizer, text: str) -> Vec<u64> {
+    if tok.gpt2_regex {
+        let pieces = gpt2_pretokenize(text, tok.add_prefix_space)
+        if tok.split_digits { pieces = split_digit_pieces(pieces) }
+        return encode_piece_list(tok, pieces)
+    }
+    if tok.whitespace_split || tok.metaspace {
+        let pieces = if tok.metaspace { metaspace_pieces(text) } else { whitespace_pieces(text) }
+        if tok.split_digits { pieces = split_digit_pieces(pieces) }
+        return encode_piece_list(tok, pieces)
+    }
+    if tok.byte_level && tok.add_prefix_space && text.len() > 0 && !text.starts_with(" ") {
+        return tok.encode_bytes(std.bytes.of_str(" $text"))
+    }
+    tok.encode_bytes(std.bytes.of_str(text))
+}
+
+priv fn metaspace_pieces(text: str) -> Vec<Vec<u8>> {
+    let bytes = std.bytes.of_str(text)
+    let mark: Vec<u8> = [226, 150, 129] // ▁
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let is_mark = i + 2 < bytes.len() && bytes[i] == mark[0] && bytes[i + 1] == mark[1] && bytes[i + 2] == mark[2]
+        if is_mark && cur.len() > 0 {
+            out.push(cur.clone())
+            cur = []
+        }
+        if is_mark {
+            cur.push(mark[0]); cur.push(mark[1]); cur.push(mark[2])
+            i += 3
+        } else {
+            cur.push(bytes[i])
+            i += 1
+        }
+    }
+    if cur.len() > 0 { out.push(move cur) }
+    move out
+}
+
+priv fn encode_with_added(tok: BpeTokenizer, text: str) -> Vec<u64> {
+    if tok.added.len() == 0 { return encode_body(tok, text) }
+    let bytes = std.bytes.of_str(text)
+    let ids: Vec<u64> = []
+    let i: u64 = 0
+    let raw: Vec<u8> = []
+    while i < bytes.len() {
+        if match_added(tok, bytes, i) is .Some(hit) {
+            if raw.len() > 0 {
+                let span = std.text.from_utf8_lossy(raw.view_of())
+                for id in encode_body(tok, span) { ids.push(id) }
+                raw = []
+            }
+            ids.push(hit.0)
+            i += hit.1
+        } else {
+            raw.push(bytes[i])
+            i += 1
+        }
+    }
+    if raw.len() > 0 {
+        let span = std.text.from_utf8_lossy(raw.view_of())
+        for id in encode_body(tok, span) { ids.push(id) }
+    }
+    move ids
+}
+
+priv fn truncate_ids(tok: BpeTokenizer, ids: [u64]) -> Vec<u64> {
+    if tok.max_length == 0 || ids.len() <= tok.max_length { return ids.to_vec() }
+    if tok.truncation_left { return ids[ids.len() - tok.max_length..ids.len()].to_vec() }
+    if tok.post_eos && tok.max_length > 0 {
+        if tok.special.eos is .Some(eos) {
+            if ids.len() > 0 && ids[ids.len() - 1] == eos {
+                let keep = ids[0..tok.max_length - 1].to_vec()
+                keep.push(eos)
+                return move keep
+            }
+        }
+    }
+    ids[0..tok.max_length].to_vec()
 }
 
 /// Encodes UTF-8 text into token IDs using the learned merge rules in training order.
@@ -439,16 +594,22 @@ pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> {
     if tok.post_bos {
         if tok.special.bos is .Some(id) { ids.push(id) }
     }
-    let body = if tok.gpt2_regex { encode_piece_list(tok, gpt2_pretokenize(norm, tok.add_prefix_space)) }
-        else if tok.whitespace_split { encode_piece_list(tok, whitespace_pieces(norm)) }
-        else if tok.byte_level && tok.add_prefix_space && norm.len() > 0 && !norm.starts_with(" ") {
-            tok.encode_bytes(std.bytes.of_str(" $norm"))
-        } else { tok.encode_bytes(std.bytes.of_str(norm)) }
-    for id in body { ids.push(id) }
+    for id in encode_with_added(tok, norm) { ids.push(id) }
     if tok.post_eos {
         if tok.special.eos is .Some(id) { ids.push(id) }
     }
-    move ids
+    truncate_ids(tok, ids)
+}
+
+/// Encodes, truncates to `width`, and pads with the PAD token.
+pub fn BpeTokenizer.encode_padded(tok: BpeTokenizer, text: str, width: u64) -> Vec<u64> fails { torch.Error } {
+    let .Some(pad) = tok.special.pad else { fail torch.Error.BadArgument { name: "pad" } }
+    let ids = tok.encode(text)
+    let out: Vec<u64> = []
+    let n = std.num.min(ids.len(), width)
+    for i in 0..n { out.push(ids[i]) }
+    for _ in n..width { out.push(pad) }
+    move out
 }
 
 priv fn bpe_plain(tok: BpeTokenizer, bytes: [u8]) -> Vec<u64> {
@@ -561,8 +722,26 @@ pub fn BpeTokenizer.token_bytes(tok: BpeTokenizer, id: u64) -> Vec<u8> {
 /// Decodes token IDs back into a UTF-8 string. Special tokens are omitted unless `keep_special`.
 pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u64], keep_special: bool = false) -> str {
     let text = std.text.from_utf8_lossy(tok.decode_bytes(ids, keep_special).view_of())
+    if tok.metaspace { text = text.replace("▁", " ") }
+    text = apply_replacements(text, tok.decode_replacements)
+    if tok.strip_decode { text = strip_text(text) }
     if tok.strip_prefix_space && text.starts_with(" ") { return text[1..text.len()].clone() }
     move text
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+priv fn byte_fallback_byte(piece: [u8]) -> Option<u8> {
+    if piece.len() != 6 { return .None }
+    if piece[0] != 60 || piece[1] != 48 || piece[2] != 120 || piece[5] != 62 { return .None }
+    let .Some(hi) = hex_nibble(piece[3]) else { return .None }
+    let .Some(lo) = hex_nibble(piece[4]) else { return .None }
+    .Some((hi << 4) | lo)
 }
 
 pub fn BpeTokenizer.decode_bytes(tok: BpeTokenizer, ids: [u64], keep_special: bool = false) -> Vec<u8> {
@@ -570,6 +749,9 @@ pub fn BpeTokenizer.decode_bytes(tok: BpeTokenizer, ids: [u64], keep_special: bo
     for id in ids {
         if !keep_special && is_special(tok, id) { continue }
         if id < tok.vocab.len() {
+            if tok.byte_fallback {
+                if byte_fallback_byte(tok.vocab[id]) is .Some(b) { raw.push(b); continue }
+            }
             for b in tok.vocab[id] { raw.push(b) }
         } else if tok.special.unk is .Some(unk) && unk < tok.vocab.len() {
             for b in tok.vocab[unk] { raw.push(b) }
@@ -732,7 +914,66 @@ pub fn BpeTokenizer.save_json(tok: BpeTokenizer) -> str {
     }
     out.push("]")
     out.push(if tok.split_words { ",\"split_words\":true" } else { ",\"split_words\":false" })
-    out.push("}}")
+    out.push("}")
+    if tok.nfc || tok.strip || tok.lowercase || tok.strip_accents || tok.prepend.len() > 0 || tok.replacements.len() > 0 {
+        out.push(",\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[")
+        let first = true
+        if tok.nfc { if !first { out.push(",") }; first = false; out.push("{\"type\":\"NFC\"}") }
+        if tok.strip_accents { if !first { out.push(",") }; first = false; out.push("{\"type\":\"StripAccents\"}") }
+        if tok.strip { if !first { out.push(",") }; first = false; out.push("{\"type\":\"Strip\"}") }
+        if tok.lowercase { if !first { out.push(",") }; first = false; out.push("{\"type\":\"Lowercase\"}") }
+        if tok.prepend.len() > 0 { if !first { out.push(",") }; first = false; out.push("{\"type\":\"Prepend\",\"prepend\":\"${json_escape_text(tok.prepend)}\"}") }
+        for pair in tok.replacements {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"type\":\"Replace\",\"pattern\":{\"String\":\"${json_escape_text(pair.0)}\"},\"content\":\"${json_escape_text(pair.1)}\"}")
+        }
+        out.push("]}")
+    }
+    if tok.gpt2_regex || tok.byte_level || tok.whitespace_split || tok.metaspace || tok.split_digits {
+        out.push(",\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[")
+        let first = true
+        if tok.metaspace { if !first { out.push(",") }; first = false; out.push("{\"type\":\"Metaspace\",\"replacement\":\"▁\"}") }
+        if tok.whitespace_split { if !first { out.push(",") }; first = false; out.push("{\"type\":\"WhitespaceSplit\"}") }
+        if tok.split_digits { if !first { out.push(",") }; first = false; out.push("{\"type\":\"Digits\"}") }
+        if tok.byte_level || tok.gpt2_regex {
+            if !first { out.push(",") }
+            let regex = if tok.gpt2_regex { "true" } else { "false" }
+            let prefix = if tok.add_prefix_space { "true" } else { "false" }
+            out.push("{\"type\":\"ByteLevel\",\"use_regex\":$regex,\"add_prefix_space\":$prefix}")
+        }
+        out.push("]}")
+    }
+    out.push(",\"decoder\":{\"type\":\"Sequence\",\"decoders\":[")
+    let dfirst = true
+    if tok.byte_level || tok.strip_prefix_space {
+        dfirst = false
+        let prefix = if tok.strip_prefix_space { "true" } else { "false" }
+        out.push("{\"type\":\"ByteLevel\",\"add_prefix_space\":$prefix}")
+    }
+    if tok.metaspace { if !dfirst { out.push(",") }; dfirst = false; out.push("{\"type\":\"Metaspace\",\"replacement\":\"▁\"}") }
+    if tok.byte_fallback { if !dfirst { out.push(",") }; dfirst = false; out.push("{\"type\":\"ByteFallback\"}") }
+    if tok.strip_decode { if !dfirst { out.push(",") }; dfirst = false; out.push("{\"type\":\"Strip\"}") }
+    for pair in tok.decode_replacements {
+        if !dfirst { out.push(",") }
+        dfirst = false
+        out.push("{\"type\":\"Replace\",\"pattern\":{\"String\":\"${json_escape_text(pair.0)}\"},\"content\":\"${json_escape_text(pair.1)}\"}")
+    }
+    out.push("]}")
+    if tok.post_bos || tok.post_eos {
+        out.push(",\"post_processor\":{\"type\":\"TemplateProcessing\",\"single\":[")
+        let first = true
+        if tok.post_bos { first = false; out.push("{\"SpecialToken\":{\"id\":\"<s>\",\"type_id\":0}}") }
+        if !first { out.push(",") }
+        out.push("{\"Sequence\":{\"id\":\"A\",\"type_id\":0}}")
+        if tok.post_eos { out.push(",{\"SpecialToken\":{\"id\":\"</s>\",\"type_id\":0}}") }
+        out.push("]}")
+    }
+    if tok.max_length > 0 {
+        let dir = if tok.truncation_left { "Left" } else { "Right" }
+        out.push(",\"truncation\":{\"max_length\":${tok.max_length},\"direction\":\"$dir\"}")
+    }
+    out.push("}")
     move out
 }
 
@@ -860,11 +1101,24 @@ pub fn BpeTokenizer.load_json(text: str) -> BpeTokenizer fails { torch.Error } {
     let split_words = (root.get("split_words") is .Some(s) && (s.as_bool() ?? false))
         || (model.get("split_words") is .Some(s) && (s.as_bool() ?? false))
     let pipe = read_pipeline(root)
+    let max_length = pipe.max_length
+    let truncation_left = pipe.truncation_left
+    if root.get("truncation") is .Some(t) && !t.is_null() {
+        if t.get("max_length") is .Some(m) {
+            if m.as_u64() is .Some(v) { max_length = v }
+            else if m.as_i64() is .Some(v) && v >= 0 { max_length = v.to_u64() }
+        }
+        if t.get("direction") is .Some(d) && d.as_str() is .Some(s) && s == "Left" { truncation_left = true }
+    }
     BpeTokenizer {
         merges: move merges, vocab: move vocab, special, split_words, added: move added,
-        lowercase: pipe.0, byte_level: pipe.1, gpt2_regex: pipe.2, add_prefix_space: pipe.3, whitespace_split: pipe.4,
-        nfc: pipe.5, strip: pipe.6, strip_prefix_space: pipe.7, post_bos: pipe.8, post_eos: pipe.9,
-        replacements: pipe.10,
+        lowercase: pipe.lowercase, byte_level: pipe.byte_level, gpt2_regex: pipe.gpt2_regex,
+        add_prefix_space: pipe.add_prefix_space, whitespace_split: pipe.whitespace_split,
+        nfc: pipe.nfc, strip: pipe.strip, strip_prefix_space: pipe.strip_prefix_space,
+        post_bos: pipe.post_bos, post_eos: pipe.post_eos, replacements: pipe.replacements,
+        prepend: pipe.prepend, metaspace: pipe.metaspace, split_digits: pipe.split_digits,
+        max_length, truncation_left, strip_decode: pipe.strip_decode,
+        decode_replacements: pipe.decode_replacements, strip_accents: pipe.strip_accents, byte_fallback: pipe.byte_fallback,
     }
 }
 
@@ -876,19 +1130,27 @@ priv struct NormFlags {
     lowercase: bool,
     nfc: bool,
     strip: bool,
+    strip_accents: bool,
+    prepend: str,
     replacements: Vec<(str, str)>,
 }
 
 priv fn read_normalizer(n: std.json.DocNode) -> NormFlags {
-    let flags = NormFlags { lowercase: false, nfc: false, strip: false, replacements: [] }
+    let flags = NormFlags { lowercase: false, nfc: false, strip: false, strip_accents: false, prepend: "", replacements: [] }
     let kind = node_type(n)
     if kind == "Lowercase" { flags.lowercase = true }
     if kind == "NFC" || kind == "NFKC" || kind == "NFD" || kind == "NFKD" { flags.nfc = true }
     if kind == "BertNormalizer" {
         if n.get("lowercase") is .Some(v) && (v.as_bool() ?? false) { flags.lowercase = true }
         flags.strip = true
+        let accents = if n.get("strip_accents") is .Some(v) { v.as_bool() ?? flags.lowercase } else { flags.lowercase }
+        flags.strip_accents = accents
     }
-    if kind == "Strip" || kind == "StripAccents" { flags.strip = kind == "Strip" }
+    if kind == "Strip" { flags.strip = true }
+    if kind == "StripAccents" { flags.strip_accents = true }
+    if kind == "Prepend" {
+        if n.get("prepend") is .Some(p) && p.as_str() is .Some(s) { flags.prepend = s.clone() }
+    }
     if kind == "Replace" {
         let pattern = ""
         let content = ""
@@ -907,6 +1169,8 @@ priv fn read_normalizer(n: std.json.DocNode) -> NormFlags {
                 if part.lowercase { flags.lowercase = true }
                 if part.nfc { flags.nfc = true }
                 if part.strip { flags.strip = true }
+                if part.strip_accents { flags.strip_accents = true }
+                if part.prepend.len() > 0 { flags.prepend = part.prepend.clone() }
                 for pair in part.replacements { flags.replacements.push(pair.clone()) }
             }
         }
@@ -925,88 +1189,137 @@ priv fn template_has(node: std.json.DocNode, token: str) -> bool {
     false
 }
 
-priv fn read_pretok(n: std.json.DocNode) -> (bool, bool, bool, bool) {
+priv struct PretokFlags {
+    byte_level: bool,
+    gpt2_regex: bool,
+    add_prefix_space: bool,
+    whitespace_split: bool,
+    metaspace: bool,
+    split_digits: bool,
+}
+
+priv fn read_pretok(n: std.json.DocNode) -> PretokFlags {
+    let flags = PretokFlags { byte_level: false, gpt2_regex: false, add_prefix_space: false, whitespace_split: false, metaspace: false, split_digits: false }
     let kind = node_type(n)
     if kind == "ByteLevel" {
-        let regex = if n.get("use_regex") is .Some(v) { v.as_bool() ?? true } else { true }
-        let prefix = if n.get("add_prefix_space") is .Some(v) { v.as_bool() ?? false } else { false }
-        return (true, regex, prefix, false)
+        flags.byte_level = true
+        flags.gpt2_regex = if n.get("use_regex") is .Some(v) { v.as_bool() ?? true } else { true }
+        flags.add_prefix_space = if n.get("add_prefix_space") is .Some(v) { v.as_bool() ?? false } else { false }
+        return move flags
     }
-    if kind == "Whitespace" || kind == "WhitespaceSplit" { return (false, false, false, true) }
+    if kind == "Whitespace" || kind == "WhitespaceSplit" { flags.whitespace_split = true; return move flags }
+    if kind == "Metaspace" { flags.metaspace = true; return move flags }
+    if kind == "Digits" { flags.split_digits = true; return move flags }
     if kind == "Sequence" {
-        let byte_level = false
-        let regex = false
-        let prefix = false
-        let white = false
         if n.get("pretokenizers") is .Some(arr) && arr.is_array() {
             let it = arr.elems()
             while it.next(arr) is .Some(item) {
                 let part = read_pretok(item)
-                if part.0 { byte_level = true }
-                if part.1 { regex = true }
-                if part.2 { prefix = true }
-                if part.3 { white = true }
+                if part.byte_level { flags.byte_level = true }
+                if part.gpt2_regex { flags.gpt2_regex = true }
+                if part.add_prefix_space { flags.add_prefix_space = true }
+                if part.whitespace_split { flags.whitespace_split = true }
+                if part.metaspace { flags.metaspace = true }
+                if part.split_digits { flags.split_digits = true }
             }
         }
-        return (byte_level, regex, prefix, white)
     }
-    (false, false, false, false)
+    move flags
 }
 
-priv fn read_pipeline(root: std.json.DocNode) -> (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, Vec<(str, str)>) {
-    let lowercase = false
-    let nfc = false
-    let strip = false
-    let replacements: Vec<(str, str)> = []
-    if root.get("normalizer") is .Some(n) && !n.is_null() {
-        let flags = read_normalizer(n)
-        lowercase = flags.lowercase
-        nfc = flags.nfc
-        strip = flags.strip
-        replacements = flags.replacements
+priv struct PipeFlags {
+    lowercase: bool,
+    byte_level: bool,
+    gpt2_regex: bool,
+    add_prefix_space: bool,
+    whitespace_split: bool,
+    nfc: bool,
+    strip: bool,
+    strip_prefix_space: bool,
+    post_bos: bool,
+    post_eos: bool,
+    replacements: Vec<(str, str)>,
+    prepend: str,
+    metaspace: bool,
+    split_digits: bool,
+    max_length: u64,
+    truncation_left: bool,
+    strip_decode: bool,
+    decode_replacements: Vec<(str, str)>,
+    strip_accents: bool,
+    byte_fallback: bool,
+}
+
+priv fn read_decode_item(item: std.json.DocNode, mut flags: PipeFlags) {
+    let kind = node_type(item)
+    if kind == "ByteLevel" {
+        if item.get("add_prefix_space") is .Some(v) { flags.strip_prefix_space = v.as_bool() ?? flags.strip_prefix_space }
     }
-    let byte_level = false
-    let regex = false
-    let prefix = false
-    let white = false
+    if kind == "Metaspace" { flags.metaspace = true }
+    if kind == "ByteFallback" { flags.byte_fallback = true }
+    if kind == "Strip" { flags.strip_decode = true }
+    if kind == "Replace" {
+        let pattern = ""
+        let content = ""
+        if item.get("pattern") is .Some(p) {
+            if p.as_str() is .Some(s) { pattern = s.clone() }
+            else if p.get("String") is .Some(s) && s.as_str() is .Some(v) { pattern = v.clone() }
+        }
+        if item.get("content") is .Some(c) && c.as_str() is .Some(s) { content = s.clone() }
+        if pattern.len() > 0 { flags.decode_replacements.push((pattern, content)) }
+    }
+}
+
+priv fn read_pipeline(root: std.json.DocNode) -> PipeFlags {
+    let flags = PipeFlags {
+        lowercase: false, byte_level: false, gpt2_regex: false, add_prefix_space: false, whitespace_split: false,
+        nfc: false, strip: false, strip_prefix_space: false, post_bos: false, post_eos: false, replacements: [],
+        prepend: "", metaspace: false, split_digits: false, max_length: 0, truncation_left: false,
+        strip_decode: false, decode_replacements: [], strip_accents: false, byte_fallback: false,
+    }
+    if root.get("normalizer") is .Some(n) && !n.is_null() {
+        let part = read_normalizer(n)
+        flags.lowercase = part.lowercase
+        flags.nfc = part.nfc
+        flags.strip = part.strip
+        flags.strip_accents = part.strip_accents
+        flags.prepend = part.prepend
+        flags.replacements = part.replacements
+    }
     if root.get("pre_tokenizer") is .Some(n) && !n.is_null() {
         let part = read_pretok(n)
-        byte_level = part.0
-        regex = part.1
-        prefix = part.2
-        white = part.3
+        flags.byte_level = part.byte_level
+        flags.gpt2_regex = part.gpt2_regex
+        flags.add_prefix_space = part.add_prefix_space
+        flags.whitespace_split = part.whitespace_split
+        flags.metaspace = part.metaspace
+        flags.split_digits = part.split_digits
+        flags.strip_prefix_space = part.add_prefix_space
     }
-    let strip_prefix = prefix
     if root.get("decoder") is .Some(d) && !d.is_null() {
-        if node_type(d) == "ByteLevel" {
-            if d.get("add_prefix_space") is .Some(v) { strip_prefix = v.as_bool() ?? strip_prefix }
-        } else if node_type(d) == "Sequence" {
+        if node_type(d) == "Sequence" {
             if d.get("decoders") is .Some(arr) && arr.is_array() {
                 let it = arr.elems()
-                while it.next(arr) is .Some(item) {
-                    if node_type(item) == "ByteLevel" {
-                        if item.get("add_prefix_space") is .Some(v) { strip_prefix = v.as_bool() ?? strip_prefix }
-                    }
-                }
+                while it.next(arr) is .Some(item) { read_decode_item(item, mut flags) }
             }
+        } else {
+            read_decode_item(d, mut flags)
         }
     }
-    let post_bos = false
-    let post_eos = false
     if root.get("post_processor") is .Some(p) && !p.is_null() {
         let kind = node_type(p)
         if kind == "TemplateProcessing" {
             if p.get("single") is .Some(single) {
-                post_bos = template_has(single, "<s>") || template_has(single, "<bos>") || template_has(single, "<|startoftext|>")
-                post_eos = template_has(single, "</s>") || template_has(single, "<eos>") || template_has(single, "<|endoftext|>")
+                flags.post_bos = template_has(single, "<s>") || template_has(single, "<bos>") || template_has(single, "<|startoftext|>")
+                flags.post_eos = template_has(single, "</s>") || template_has(single, "<eos>") || template_has(single, "<|endoftext|>")
             }
         }
         if kind == "RobertaProcessing" || kind == "BertProcessing" {
-            post_bos = true
-            post_eos = true
+            flags.post_bos = true
+            flags.post_eos = true
         }
     }
-    (lowercase, byte_level, regex, prefix, white, nfc, strip, strip_prefix, post_bos, post_eos, move replacements)
+    move flags
 }
 
 priv fn find_vocab_opt(vocab: [Vec<u8>], piece: [u8]) -> Option<u64> {
@@ -1066,12 +1379,54 @@ pub fn BpeTokenizer.apply_tokenizer_config(tok: BpeTokenizer, text: str) -> BpeT
     let post_eos = tok.post_eos
     if root.get("add_bos_token") is .Some(v) { post_bos = v.as_bool() ?? post_bos }
     if root.get("add_eos_token") is .Some(v) { post_eos = v.as_bool() ?? post_eos }
+    let max_length = tok.max_length
+    if root.get("model_max_length") is .Some(n) {
+        if n.as_u64() is .Some(v) { max_length = v }
+        else if n.as_i64() is .Some(v) && v > 0 { max_length = v.to_u64() }
+    }
+    let truncation_left = tok.truncation_left
+    if root.get("truncation_side") is .Some(n) && n.as_str() is .Some(s) { truncation_left = s == "left" }
     BpeTokenizer {
         merges: tok.merges.clone(), vocab: tok.vocab.clone(), special, split_words: tok.split_words, added: tok.added.clone(),
         lowercase: tok.lowercase, byte_level: tok.byte_level, gpt2_regex: tok.gpt2_regex,
         add_prefix_space: tok.add_prefix_space, whitespace_split: tok.whitespace_split,
         nfc: tok.nfc, strip: tok.strip, strip_prefix_space: tok.strip_prefix_space,
         post_bos, post_eos, replacements: tok.replacements.clone(),
+        prepend: tok.prepend.clone(), metaspace: tok.metaspace, split_digits: tok.split_digits,
+        max_length, truncation_left, strip_decode: tok.strip_decode,
+        decode_replacements: tok.decode_replacements.clone(),
+        strip_accents: tok.strip_accents, byte_fallback: tok.byte_fallback,
+    }
+}
+
+/// Applies Hugging Face `generation_config.json` token IDs onto the tokenizer specials.
+pub fn BpeTokenizer.apply_generation_config(tok: BpeTokenizer, text: str) -> BpeTokenizer fails { torch.Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail torch.Error.BadArgument { name: "generation_config" } }
+    let root = doc.root()
+    if !root.is_object() { fail torch.Error.BadArgument { name: "generation_config" } }
+    let special = tok.special
+    if root.get("bos_token_id") is .Some(n) {
+        if n.as_u64() is .Some(v) { special.bos = .Some(v) }
+        else if n.as_i64() is .Some(v) && v >= 0 { special.bos = .Some(v.to_u64()) }
+    }
+    if root.get("eos_token_id") is .Some(n) {
+        if n.as_u64() is .Some(v) { special.eos = .Some(v) }
+        else if n.as_i64() is .Some(v) && v >= 0 { special.eos = .Some(v.to_u64()) }
+    }
+    if root.get("pad_token_id") is .Some(n) {
+        if n.as_u64() is .Some(v) { special.pad = .Some(v) }
+        else if n.as_i64() is .Some(v) && v >= 0 { special.pad = .Some(v.to_u64()) }
+    }
+    BpeTokenizer {
+        merges: tok.merges.clone(), vocab: tok.vocab.clone(), special, split_words: tok.split_words, added: tok.added.clone(),
+        lowercase: tok.lowercase, byte_level: tok.byte_level, gpt2_regex: tok.gpt2_regex,
+        add_prefix_space: tok.add_prefix_space, whitespace_split: tok.whitespace_split,
+        nfc: tok.nfc, strip: tok.strip, strip_prefix_space: tok.strip_prefix_space,
+        post_bos: tok.post_bos, post_eos: tok.post_eos, replacements: tok.replacements.clone(),
+        prepend: tok.prepend.clone(), metaspace: tok.metaspace, split_digits: tok.split_digits,
+        max_length: tok.max_length, truncation_left: tok.truncation_left, strip_decode: tok.strip_decode,
+        decode_replacements: tok.decode_replacements.clone(),
+        strip_accents: tok.strip_accents, byte_fallback: tok.byte_fallback,
     }
 }
 
@@ -1086,7 +1441,12 @@ pub fn BpeTokenizer.load_dir(dir: str) -> BpeTokenizer needs { std.sys.Fs } fail
     let cfg_path = join_dir(dir, "tokenizer_config.json")
     if std.sys.Fs.exists(cfg_path)? {
         let text = std.text.from_utf8(std.sys.Fs.read(cfg_path)?) ?? ""
-        return tok.apply_tokenizer_config(text)?
+        tok = tok.apply_tokenizer_config(text)?
+    }
+    let gen_path = join_dir(dir, "generation_config.json")
+    if std.sys.Fs.exists(gen_path)? {
+        let text = std.text.from_utf8(std.sys.Fs.read(gen_path)?) ?? ""
+        tok = tok.apply_generation_config(text)?
     }
     tok
 }

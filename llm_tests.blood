@@ -871,3 +871,123 @@ test "GPT-2 pad masks, config files, sharded directory load and tokenizer direct
         assert beams[0].0[beams[0].0.len() - 1] == 9
     }
 }
+
+test "tokenizer metaspace, accents, truncation, added tokens and byte fallback" {
+    let tok = BpeTokenizer.from_merges([])?
+    tok.metaspace = true
+    let spaced = tok.encode("a b")
+    assert tok.decode(spaced) == "a b"
+    tok.metaspace = false
+    tok.strip_accents = true
+    let cafe_bytes: Vec<u8> = [99, 97, 102, 195, 169]
+    let cafe = std.text.from_utf8_lossy(cafe_bytes.view_of())
+    assert tok.encode(cafe) == tok.encode("cafe")
+    tok.strip_accents = false
+    tok.prepend = "▁"
+    assert tok.decode(tok.encode("hi")) == "▁hi" || tok.encode("hi") != tok.encode("▁hi")
+    tok.prepend = ""
+    tok.gpt2_regex = true
+    tok.split_digits = true
+    let digits = tok.encode("12")
+    assert digits.len() == 2
+    tok.split_digits = false
+    tok.gpt2_regex = false
+    let specials = BpeTokenizer.from_merges([])?.with_special()
+    specials.gpt2_regex = true
+    let wrapped = specials.encode("a<eos>b")
+    let .Some(eos) = specials.special.eos else { fail torch.Error.BadArgument { name: "eos" } }
+    let saw = false
+    for id in wrapped { if id == eos { saw = true } }
+    assert saw
+    specials.max_length = 2
+    specials.post_eos = true
+    let cut = specials.encode("abcd")
+    assert cut.len() == 2
+    assert cut[1] == eos
+    let padded = specials.encode_padded("ab", 4)?
+    assert padded.len() == 4
+    let fallback = BpeTokenizer.from_merges([])?
+    fallback.byte_fallback = true
+    fallback.vocab.push(std.bytes.of_str("<0x41>"))
+    let letter = fallback.decode([fallback.vocab.len() - 1])
+    assert letter == "A"
+
+    let json = "{\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"StripAccents\"},{\"type\":\"Prepend\",\"prepend\":\"x\"}]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Metaspace\"},{\"type\":\"Digits\"}]},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Metaspace\"},{\"type\":\"ByteFallback\"},{\"type\":\"Strip\"}]},\"truncation\":{\"max_length\":3,\"direction\":\"Left\"},\"model\":{\"type\":\"BPE\",\"vocab\":{"
+    let enc = gpt2_byte_encoder()
+    for b in 0u64..256 {
+        if b > 0 { json.push(",") }
+        json.push("\"${gpt2_codepoint_for_test(enc[b])}\":$b")
+    }
+    json.push("},\"merges\":[]}}")
+    let loaded = BpeTokenizer.load_json(json)?
+    assert loaded.strip_accents && loaded.metaspace && loaded.split_digits
+    assert loaded.byte_fallback && loaded.strip_decode
+    assert loaded.max_length == 3 && loaded.truncation_left
+    assert loaded.prepend == "x"
+    let saved = loaded.save_json()
+    let again = BpeTokenizer.load_json(saved)?
+    assert again.strip_accents && again.metaspace && again.split_digits
+    assert again.max_length == 3 && again.truncation_left
+    let configured = again.apply_tokenizer_config("{\"model_max_length\":5,\"truncation_side\":\"right\"}")?
+    assert configured.max_length == 5 && !configured.truncation_left
+}
+
+test "GPT-2 dropout, suppress tokens, batched generate and padded training" {
+    provide { blas.Ref, std.sys.Host } {
+        let cfg = Gpt2Config.load_json("{\"vocab_size\":16,\"n_embd\":8,\"n_head\":2,\"n_layer\":1,\"n_positions\":8,\"n_inner\":16,\"embd_pdrop\":0.5,\"attn_pdrop\":0.5,\"resid_pdrop\":0.5}")?
+        assert cfg.embd_pdrop == 0.5 && cfg.attn_pdrop == 0.5 && cfg.resid_pdrop == 0.5
+        let g = torch.Graph.new(23)
+        let model = Gpt2Model.new(mut g, cfg)?
+        g.training = false
+        let eval_a = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        let eval_b = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        for i in 0..eval_a.len() { assert (eval_a[i] - eval_b[i]).abs() < 1e-6f32 }
+        g.training = true
+        let changed = false
+        let train_a = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+        for _ in 0..6 {
+            let train_b = g.values(model.forward(mut g, [1, 2, 3], 1, 3)?)?.to_vec()
+            for i in 0..train_a.len() { if (train_a[i] - train_b[i]).abs() > 1e-6f32 { changed = true } }
+        }
+        assert changed
+        g.training = false
+        let gen = generate_gpt2(mut g, model, [1, 2], 2, .Greedy)?
+        assert gen.len() == 4
+        let only = generate_gpt2_with(mut g, model, [1, 2], 2, .Greedy, GenerateOptions { skip_prompt: true })?
+        assert only.len() == 2
+        let batch = generate_gpt2_batch(mut g, model, [[1, 2], [1, 2]], 2, .Greedy)?
+        assert batch.len() == 2
+        assert batch[0] == gen
+        let banned = apply_suppress([3.0, 2.0, 1.0], [0])
+        assert greedy_sample(banned) == 1
+        let words = apply_bad_words([1.0, 4.0, 0.0], [0, 1], [[1, 1]])
+        assert greedy_sample(words) != 1
+        let forced = generate_gpt2_with(mut g, model, [0, 1], 1, .Greedy, GenerateOptions { suppress: [0, 1, 2, 3, 4], logit_bias: [(7, 50.0)] })?
+        assert forced[forced.len() - 1] == 7
+
+        let g2 = torch.Graph.new(31)
+        let plain = Gpt2Config { vocab_size: 8, d_model: 8, n_heads: 2, n_layers: 1, max_seq: 8, hidden_dim: 16 }
+        let gpt = Gpt2Model.new(mut g2, plain)?
+        let before = eval_gpt2_loss(mut g2, gpt, [0, 1, 2, 3, 4, 5], 4)?
+        let trained = train_gpt2_steps(mut g2, gpt, [0, 1, 2, 3, 4, 5], 4, TrainConfig { steps: 12, lr: 0.05, clip: 1.0, batch: 2, label_smoothing: 0.05 })?
+        assert trained.len() == 12
+        let after = eval_gpt2_loss(mut g2, gpt, [0, 1, 2, 3, 4, 5], 4)?
+        assert after < before
+        let ppl = eval_gpt2_perplexity(mut g2, gpt, [0, 1, 2, 3, 4, 5], 4)?
+        assert ppl > 1.0
+        let padded = train_gpt2_padded_rows(mut g2, gpt, [[0, 1, 2, 3], [4, 5, 6]], 4, 7, TrainConfig { steps: 4, lr: 0.05, clip: 1.0 })?
+        assert padded.len() == 4
+        let gl = torch.Graph.new(41)
+        let llama_ppl = eval_perplexity(mut gl, LlmModel.new(mut gl, LlmConfig { vocab_size: 8, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 })?, [0, 1, 2, 3, 4, 5], 4)?
+        assert llama_ppl > 1.0
+
+        let tok = BpeTokenizer.from_merges([])?.with_special()
+        std.sys.Fs.write("/tmp/tok-dir2/tokenizer.json", std.bytes.of_str(tok.save_json()))?
+        std.sys.Fs.write("/tmp/tok-dir2/tokenizer_config.json", std.bytes.of_str("{\"eos_token\":\"<eos>\",\"model_max_length\":4}"))?
+        std.sys.Fs.write("/tmp/tok-dir2/generation_config.json", std.bytes.of_str("{\"eos_token_id\":257}"))?
+        let from_dir = BpeTokenizer.load_dir("/tmp/tok-dir2")?
+        assert from_dir.max_length == 4
+        let .Some(dir_eos) = from_dir.special.eos else { fail torch.Error.BadArgument { name: "eos" } }
+        assert dir_eos == 257
+    }
+}

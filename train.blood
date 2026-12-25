@@ -43,9 +43,10 @@ pub struct TrainConfig {
     pub accum: u64 = 1,
     pub stride: u64 = 1,
     pub batch: u64 = 1,
+    pub label_smoothing: f64 = 0.0,
 }
 
-priv fn pack_window_batch(windows: [(Vec<u64>, Vec<u64>)], at: u64, batch: u64, seq: u64) -> (Vec<u64>, Vec<u64>) {
+pub fn pack_window_batch(windows: [(Vec<u64>, Vec<u64>)], at: u64, batch: u64, seq: u64) -> (Vec<u64>, Vec<u64>) {
     let src: Vec<u64> = []
     let tgt: Vec<u64> = []
     for b in 0..batch {
@@ -70,11 +71,13 @@ pub fn train_steps(
     let accum = if cfg.accum == 0 { 1 } else { cfg.accum }
     let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr), .Some(cfg.weight_decay))?
     let losses: Vec<f64> = []
+    let saved_train = g.training
+    g.training = true
     for step in 0..cfg.steps {
         if step % accum == 0 { g.zero_grad() }
         let packed = pack_window_batch(windows, step * batch, batch, seq)
         opt.lr = warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr)
-        let loss = model.loss(mut g, packed.0, packed.1, batch, seq)?
+        let loss = model.loss(mut g, packed.0, packed.1, batch, seq, .None, cfg.label_smoothing)?
         losses.push(g.item(loss)?)
         let scaled = if accum == 1 { loss } else { g.mul_scalar(loss, 1.0 / accum.to_f64())? }
         g.backward(scaled)?
@@ -86,6 +89,7 @@ pub fn train_steps(
             opt.step(mut g)?
         }
     }
+    g.training = saved_train
     move losses
 }
 
@@ -96,14 +100,24 @@ pub fn eval_loss(
     let windows = token_windows_strided(ids, seq, if stride == 0 { 1 } else { stride })?
     if windows.len() == 0 { fail torch.Error.BadArgument { name: "windows" } }
     let saved = g.grad_enabled
+    let saved_train = g.training
     g.grad_enabled = false
+    g.training = false
     let sum: f64 = 0.0
     for pair in windows {
         sum += g.item(model.loss(mut g, pair.0.clone(), pair.1.clone(), 1, seq)?)?
         g.clear()
     }
     g.grad_enabled = saved
+    g.training = saved_train
     sum / windows.len().to_f64()
+}
+
+/// `exp` of `eval_loss`.
+pub fn eval_perplexity(
+    mut g: torch.Graph, model: LlmModel, ids: [u64], seq: u64, stride: u64 = 1,
+) -> f64 needs { blas.Blas } fails { torch.Error, blas.Error } {
+    eval_loss(mut g, model, ids, seq, stride)?.exp()
 }
 
 /// Pads each row to `seq` with `pad_id` and trains with a keep-mask so pad positions do not contribute to the loss.
@@ -133,10 +147,12 @@ pub fn train_padded_rows(
     let accum = if cfg.accum == 0 { 1 } else { cfg.accum }
     let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr), .Some(cfg.weight_decay))?
     let losses: Vec<f64> = []
+    let saved_train = g.training
+    g.training = true
     for step in 0..cfg.steps {
         if step % accum == 0 { g.zero_grad() }
         opt.lr = warmup_cosine_lr(step, cfg.warmup, cfg.steps, cfg.lr, cfg.min_lr)
-        let loss = model.loss_masked(mut g, src.clone(), tgt.clone(), batch, seq, mask.clone())?
+        let loss = model.loss_masked(mut g, src.clone(), tgt.clone(), batch, seq, mask.clone(), .None, cfg.label_smoothing)?
         losses.push(g.item(loss)?)
         let scaled = if accum == 1 { loss } else { g.mul_scalar(loss, 1.0 / accum.to_f64())? }
         g.backward(scaled)?
@@ -148,6 +164,7 @@ pub fn train_padded_rows(
             opt.step(mut g)?
         }
     }
+    g.training = saved_train
     move losses
 }
 

@@ -9,13 +9,13 @@ rather than a matched microbenchmark.
 
 | Case | Blood best | Blood median | NumPy |
 |---|---:|---:|---:|
-| BPE train + encode | 2042 µs | 2184 µs | train 83.4 ms, encode 29.2 ms |
-| RoPE 8×64×32 | 22 µs | 22 µs | 12.3 ms |
-| Decoder forward 1×32, 2 layers, d=32 | 742 µs | 790 µs | 3.47 ms |
-| Prefill 32 + 8 cached steps | 1172 µs | 1218 µs | 32-step cache 11.7 ms |
-| Cached greedy generate 8 | 324 µs | 344 µs | — |
-| Cached beam 2 beams × 4 tokens | 321 µs | 336 µs | — |
-| 2000 top-p draws, vocab 64 | 4169 µs | 4169 µs | — |
+| BPE train + encode | 2292 µs | 2493 µs | train 107.1 ms, encode 35.0 ms |
+| RoPE 8×64×32 | 24 µs | 24 µs | 14.3 ms |
+| Decoder forward 1×32, 2 layers, d=32 | 909 µs | 930 µs | 4.52 ms |
+| Prefill 32 + 8 cached steps | 1309 µs | 1459 µs | 32-step cache 15.0 ms |
+| Cached greedy generate 8 | 355 µs | 453 µs | — |
+| Cached beam 2 beams × 4 tokens | 403 µs | 473 µs | — |
+| 2000 top-p draws, vocab 64 | 5350 µs | 5350 µs | — |
 
 Blood BPE corpus is 200 repeats of a 45-character sentence; NumPy uses 400
 repeats. RoPE and the decoder are the closest pair: Blood is faster on those

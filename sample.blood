@@ -23,6 +23,9 @@ pub struct GenerateOptions {
     pub window: u64 = 0,
     pub logit_bias: Vec<(u64, f64)> = [],
     pub no_repeat_ngram: u64 = 0,
+    pub suppress: Vec<u64> = [],
+    pub bad_words: Vec<Vec<u64>> = [],
+    pub skip_prompt: bool = false,
 }
 
 /// Bans tokens that would repeat an n-gram already present in `seq`. `n == 0` leaves logits unchanged.
@@ -63,6 +66,31 @@ pub fn apply_presence_penalty(logits: [f64], seen: [u64], penalty: f64) -> Vec<f
     for id in seen { hit.insert(id, true) }
     for (id, _) in hit.entries() {
         if id < out.len() { out[id] = out[id] - penalty }
+    }
+    move out
+}
+
+/// Sets suppressed token logits to a large negative value.
+pub fn apply_suppress(logits: [f64], ids: [u64]) -> Vec<f64> {
+    let out = logits.to_vec()
+    for id in ids { if id < out.len() { out[id] = -1.0e30 } }
+    move out
+}
+
+/// Bans the next token of any bad word whose prefix already matches the end of `seq`.
+pub fn apply_bad_words(logits: [f64], seq: [u64], words: [Vec<u64>]) -> Vec<f64> {
+    let out = logits.to_vec()
+    for word in words {
+        if word.len() == 0 { continue }
+        if word.len() == 1 {
+            if word[0] < out.len() { out[word[0]] = -1.0e30 }
+            continue
+        }
+        let prefix = word[0..word.len() - 1]
+        if sequence_ends_with(seq, prefix) {
+            let banned = word[word.len() - 1]
+            if banned < out.len() { out[banned] = -1.0e30 }
+        }
     }
     move out
 }
@@ -234,7 +262,9 @@ pub fn apply_generate_penalties(logits: [f64], seen: [u64], opt: GenerateOptions
     let b = apply_frequency_penalty(a, seen, opt.frequency_penalty)
     let c = apply_presence_penalty(b, seen, opt.presence_penalty)
     let d = apply_logit_bias(c, opt.logit_bias)
-    apply_no_repeat_ngram(d, seen, opt.no_repeat_ngram)
+    let e = apply_no_repeat_ngram(d, seen, opt.no_repeat_ngram)
+    let f = apply_suppress(e, opt.suppress)
+    apply_bad_words(f, seen, opt.bad_words)
 }
 
 /// Generates from several prompts of equal length with one batched forward per step.
@@ -251,7 +281,9 @@ pub fn generate_batch(
     let done: Vec<bool> = [false for _ in 0..batch]
     let r = std.rand.seeded(opt.seed)
     let saved = g.grad_enabled
+    let saved_train = g.training
     g.grad_enabled = false
+    g.training = false
     let v = model.cfg.vocab_size
     for step in 0..max_new {
         let live = false
@@ -277,10 +309,16 @@ pub fn generate_batch(
         }
     }
     g.grad_enabled = saved
+    g.training = saved_train
+    if opt.skip_prompt {
+        let news: Vec<Vec<u64>> = []
+        for b in 0..batch { news.push(seqs[b][prompts[b].len()..seqs[b].len()].to_vec()) }
+        return move news
+    }
     move seqs
 }
 
-priv fn stopped(seq: [u64], prompt_len: u64, opt: GenerateOptions, produced: u64) -> bool {
+pub fn stopped(seq: [u64], prompt_len: u64, opt: GenerateOptions, produced: u64) -> bool {
     if produced < opt.min_new { return false }
     if opt.eos_id is .Some(eos) {
         if seq.len() > prompt_len && seq[seq.len() - 1] == eos { return true }
@@ -305,7 +343,9 @@ pub fn generate_with(
     let seq = prompt.to_vec()
     let r = std.rand.seeded(opt.seed)
     let saved = g.grad_enabled
+    let saved_train = g.training
     g.grad_enabled = false
+    g.training = false
     for step in 0..max_new {
         let start = if seq.len() > model.cfg.max_seq { seq.len() - model.cfg.max_seq } else { 0 }
         let ctx = seq[start..seq.len()].to_vec()
@@ -319,6 +359,8 @@ pub fn generate_with(
         if stopped(seq, prompt.len(), opt, step + 1) { break }
     }
     g.grad_enabled = saved
+    g.training = saved_train
+    if opt.skip_prompt { return seq[prompt.len()..seq.len()].to_vec() }
     move seq
 }
 
@@ -352,7 +394,9 @@ pub fn beam_search_with(
     if num_beams == 0 { fail torch.Error.BadArgument { name: "num_beams" } }
     if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
     let saved = g.grad_enabled
+    let saved_train = g.training
     g.grad_enabled = false
+    g.training = false
     let beams: Vec<(Vec<u64>, f64)> = [(prompt.to_vec(), 0.0)]
     let finished: Vec<(Vec<u64>, f64)> = []
     let v = model.cfg.vocab_size
@@ -409,5 +453,6 @@ pub fn beam_search_with(
     }
     if finished.len() > num_beams { finished = finished[0..num_beams].to_vec() }
     g.grad_enabled = saved
+    g.training = saved_train
     move finished
 }
