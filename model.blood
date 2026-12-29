@@ -179,7 +179,7 @@ pub struct LlmModel {
 pub fn LlmModel.new(mut g: torch.Graph, cfg: LlmConfig) -> LlmModel fails { torch.Error } {
     let cfg = cfg.validate()?
     let embed = torch.Embedding.new(mut g, "tok_embeddings", cfg.vocab_size, cfg.d_model)?
-    let blocks: Vec<DecoderBlock> = []
+    let blocks: Vec<DecoderBlock> = Vec.with_capacity<DecoderBlock>(cfg.n_layers)
     for i in 0..cfg.n_layers { blocks.push(DecoderBlock.new(mut g, "layers.$i", cfg)?) }
     let final_norm = g.parameter("norm", [1.0f32 for _ in 0..cfg.d_model], [cfg.d_model])?
     let lm_head: Option<torch.Linear> = if cfg.tie_weights {
@@ -275,8 +275,9 @@ pub fn LlmModel.perplexity(
 
 /// Copies every named parameter from the graph into host buffers, in `g.names()` order.
 pub fn snapshot_weights(g: torch.Graph) -> Vec<(str, Vec<f32>)> fails { torch.Error } {
-    let out: Vec<(str, Vec<f32>)> = []
-    for name in g.names() {
+    let names = g.names()
+    let out: Vec<(str, Vec<f32>)> = Vec.with_capacity<(str, Vec<f32>)>(names.len())
+    for name in names {
         let t = g.named(name)?
         out.push((name.clone(), g.values(t)?.to_vec()))
     }
