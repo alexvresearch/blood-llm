@@ -1416,7 +1416,7 @@ priv fn find_vocab_opt(vocab: [Vec<u8>], piece: [u8]) -> Option<u64> {
     for i in 0..vocab.len() {
         if vocab[i].len() == piece.len() {
             let same = true
-            for j in 0..piece.len() { if vocab[i][j] != piece[j] { same = false } }
+            for j in 0..piece.len() { if vocab[i][j] != piece[j] { same = false; break } }
             if same { return .Some(i) }
         }
     }
@@ -1440,7 +1440,7 @@ priv fn lookup_token_id(tok: BpeTokenizer, name: str) -> Option<u64> {
     for item in tok.added {
         if item.bytes.len() == bytes.len() {
             let same = true
-            for i in 0..bytes.len() { if item.bytes[i] != bytes[i] { same = false } }
+            for i in 0..bytes.len() { if item.bytes[i] != bytes[i] { same = false; break } }
             if same { return .Some(item.id) }
         }
     }
