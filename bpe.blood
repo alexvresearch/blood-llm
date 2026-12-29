@@ -791,7 +791,7 @@ pub fn BpeTokenizer.encode_batch(tok: BpeTokenizer, texts: [str]) -> Vec<Vec<u64
 /// Pads or truncates each encoded row to `width` with the PAD token.
 pub fn BpeTokenizer.pad_batch(tok: BpeTokenizer, rows: [Vec<u64>], width: u64) -> Vec<u64> fails { torch.Error } {
     let .Some(pad) = tok.special.pad else { fail torch.Error.BadArgument { name: "pad" } }
-    let out: Vec<u64> = []
+    let out: Vec<u64> = Vec.with_capacity<u64>(rows.len() * width)
     for row in rows {
         let n = std.num.min(row.len(), width)
         for i in 0..n { out.push(row[i]) }
@@ -842,7 +842,7 @@ priv fn byte_fallback_byte(piece: [u8]) -> Option<u8> {
 }
 
 pub fn BpeTokenizer.decode_bytes(tok: BpeTokenizer, ids: [u64], keep_special: bool = false) -> Vec<u8> {
-    let raw: Vec<u8> = []
+    let raw: Vec<u8> = Vec.with_capacity<u8>(ids.len() * 4)
     for id in ids {
         if !keep_special && is_special(tok, id) { continue }
         if id < tok.vocab.len() {
@@ -881,7 +881,7 @@ pub fn BpeTokenizer.load(text: str) -> BpeTokenizer fails { torch.Error } {
     if lines.len() < 3 || (lines[0] != "llm-bpe-v1" && lines[0] != "llm-bpe-v2") { fail torch.Error.BadArgument { name: "tokenizer" } }
     let n = try { std.num.parse_u64(lines[1].trim())? } catch { _ => fail torch.Error.BadArgument { name: "tokenizer" } }
     if lines.len() < n + 3 { fail torch.Error.BadArgument { name: "tokenizer" } }
-    let merges: Vec<MergeRule> = []
+    let merges: Vec<MergeRule> = Vec.with_capacity<MergeRule>(n)
     for i in 0..n {
         let parts = lines[i + 2].trim().split(" ")
         if parts.len() != 3 { fail torch.Error.BadArgument { name: "merges" } }
@@ -950,39 +950,32 @@ pub fn gpt2_byte_decoder() -> Map<u32, u8> {
 }
 
 fn json_escape_piece(bytes: [u8], enc: [u32]) -> str {
-    let out = ""
+    let raw: Vec<u8> = Vec.with_capacity<u8>(bytes.len() * 2)
     for b in bytes {
         let cp = enc[b.to_u64()]
-        if cp == 34 || cp == 92 { out.push("\\") }
+        if cp == 34 || cp == 92 { raw.push(92) }
         // JSON stores the GPT-2 unicode mapping as UTF-8.
-        let ch = gpt2_codepoint_utf8(cp)
-        out.push(ch)
-    }
-    move out
-}
-
-priv fn gpt2_codepoint_utf8(cp: u32) -> str {
-    let raw: Vec<u8> = []
-    if cp < 128 { raw.push(cp.to_u8()) }
-    else if cp < 2048 {
-        raw.push((192 | (cp >> 6)).to_u8())
-        raw.push((128 | (cp & 63)).to_u8())
-    } else {
-        raw.push((224 | (cp >> 12)).to_u8())
-        raw.push((128 | ((cp >> 6) & 63)).to_u8())
-        raw.push((128 | (cp & 63)).to_u8())
+        if cp < 128 { raw.push(cp.to_u8()) }
+        else if cp < 2048 {
+            raw.push((192 | (cp >> 6)).to_u8())
+            raw.push((128 | (cp & 63)).to_u8())
+        } else {
+            raw.push((224 | (cp >> 12)).to_u8())
+            raw.push((128 | ((cp >> 6) & 63)).to_u8())
+            raw.push((128 | (cp & 63)).to_u8())
+        }
     }
     std.text.from_utf8_lossy(raw.view_of())
 }
 
 fn json_escape_text(text: str) -> str {
-    let out = ""
-    for b in std.bytes.of_str(text) {
-        if b == 34 || b == 92 { out.push("\\") }
-        let one: Vec<u8> = [b]
-        out.push(std.text.from_utf8_lossy(one.view_of()))
+    let bytes = std.bytes.of_str(text)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes {
+        if b == 34 || b == 92 { raw.push(92) }
+        raw.push(b)
     }
-    move out
+    std.text.from_utf8_lossy(raw.view_of())
 }
 
 /// Writes a Hugging Face-style `tokenizer.json` with GPT-2 byte unicode, merges and added tokens.
