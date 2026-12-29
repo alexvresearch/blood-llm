@@ -515,7 +515,7 @@ priv fn whitespace_pieces(text: str) -> Vec<Vec<u8>> {
     let cur: Vec<u8> = []
     for b in std.bytes.of_str(text) {
         if is_space(b) {
-            if cur.len() > 0 { out.push(cur.clone()); cur = [] }
+            if cur.len() > 0 { out.push(move cur); cur = [] }
         } else {
             cur.push(b)
         }
@@ -533,8 +533,9 @@ priv fn encode_piece_list(tok: BpeTokenizer, pieces: [Vec<u8>]) -> Vec<u64> {
 }
 
 priv fn metaspace_text(text: str) -> str {
-    let out: Vec<u8> = []
-    for b in std.bytes.of_str(text) {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes {
         if b == 32 {
             out.push(226); out.push(150); out.push(129)
         } else {
@@ -565,8 +566,9 @@ priv fn latin_base(cp: u32) -> u32 {
 }
 
 priv fn strip_latin_accents(text: str) -> str {
-    let cps = utf8_cps(std.bytes.of_str(text))
-    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(text)
+    let cps = utf8_cps(bytes)
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
     for cp in cps {
         if (cp >= 0x300 && cp <= 0x36F) { continue }
         for b in cp_utf8(latin_base(cp)) { out.push(b) }
@@ -575,10 +577,10 @@ priv fn strip_latin_accents(text: str) -> str {
 }
 
 priv fn split_digit_pieces(pieces: [Vec<u8>]) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = []
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(pieces.len())
     for piece in pieces {
         let all_digits = piece.len() > 0
-        for b in piece { if b < 48 || b > 57 { all_digits = false } }
+        for b in piece { if b < 48 || b > 57 { all_digits = false; break } }
         if all_digits && piece.len() > 1 {
             for b in piece { out.push([b]) }
         } else {
@@ -625,7 +627,7 @@ priv fn metaspace_pieces(text: str) -> Vec<Vec<u8>> {
     while i < bytes.len() {
         let is_mark = i + 2 < bytes.len() && bytes[i] == mark[0] && bytes[i + 1] == mark[1] && bytes[i + 2] == mark[2]
         if is_mark && cur.len() > 0 {
-            out.push(cur.clone())
+            out.push(move cur)
             cur = []
         }
         if is_mark {
@@ -700,7 +702,7 @@ pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> {
 pub fn BpeTokenizer.encode_padded(tok: BpeTokenizer, text: str, width: u64) -> Vec<u64> fails { torch.Error } {
     let .Some(pad) = tok.special.pad else { fail torch.Error.BadArgument { name: "pad" } }
     let ids = tok.encode(text)
-    let out: Vec<u64> = []
+    let out: Vec<u64> = Vec.with_capacity<u64>(width)
     let n = std.num.min(ids.len(), width)
     for i in 0..n { out.push(ids[i]) }
     for _ in n..width { out.push(pad) }
@@ -733,10 +735,10 @@ priv fn match_added(tok: BpeTokenizer, bytes: [u8], at: u64) -> Option<(u64, u64
     let best_len: u64 = 0
     for tok_added in tok.added {
         let n = tok_added.bytes.len()
-        if n == 0 || at + n > bytes.len() || n < best_len { continue }
+        if n == 0 || at + n > bytes.len() || n <= best_len { continue }
         let same = true
-        for j in 0..n { if bytes[at + j] != tok_added.bytes[j] { same = false } }
-        if same && n > best_len {
+        for j in 0..n { if bytes[at + j] != tok_added.bytes[j] { same = false; break } }
+        if same {
             best_len = n
             best_id = .Some(tok_added.id)
         }

@@ -314,8 +314,8 @@ pub fn beam_search_cached(
     g.training = false
     let v = model.cfg.vocab_size
     let prompt_len = prompt.len()
-    let caches: Vec<KvCache> = []
-    let beams: Vec<(Vec<u64>, f64)> = []
+    let caches: Vec<KvCache> = Vec.with_capacity<KvCache>(num_beams)
+    let beams: Vec<(Vec<u64>, f64)> = Vec.with_capacity<(Vec<u64>, f64)>(num_beams)
     let seed_cache = KvCache.new(model.cfg, 1)
     let logits = model.forward_cached(mut g, prompt, 1, prompt_len, mut seed_cache, [])?
     let all = g.values(logits)?
@@ -341,11 +341,12 @@ pub fn beam_search_cached(
     }
     let finished: Vec<(Vec<u64>, f64)> = []
     for _ in 1..max_new {
-        let cands: Vec<(Vec<u64>, f64, KvCache)> = []
+        let live_caches: Vec<KvCache> = Vec.with_capacity<KvCache>(beams.len())
+        let cands: Vec<(Vec<u64>, f64, u64)> = Vec.with_capacity<(Vec<u64>, f64, u64)>(beams.len() * num_beams)
         for i in 0..beams.len() {
             let b = beams[i].clone()
             if eos_id is .Some(eos) && b.0[b.0.len() - 1] == eos {
-                finished.push(b.clone())
+                finished.push(move b)
                 continue
             }
             let cache = caches[i].clone()
@@ -363,12 +364,14 @@ pub fn beam_search_cached(
             g.clear()
             let order = [j for j in 0..v]
             std.slice.sort_by(mut order) { a, c => if step_lp[c] < step_lp[a] { .Less } else if step_lp[c] > step_lp[a] { .Greater } else { a.cmp(c) } }
+            let src_idx = live_caches.len()
+            live_caches.push(move cache)
             let keep_k = std.num.min(num_beams, v)
             for k in 0..keep_k {
                 let tok = order[k]
                 let seq = b.0.clone()
                 seq.push(tok)
-                cands.push((move seq, b.1 + step_lp[tok], cache.clone()))
+                cands.push((move seq, b.1 + step_lp[tok], src_idx))
             }
         }
         if cands.len() == 0 { break }
@@ -377,12 +380,12 @@ pub fn beam_search_cached(
             let sc = c.1 / std.f64.max((c.0.len() - prompt_len).to_f64(), 1.0).pow(length_penalty)
             if sc < sa { .Less } else if sc > sa { .Greater } else { .Equal }
         }
-        beams = []
-        caches = []
         let keep = std.num.min(num_beams, cands.len())
+        beams = Vec.with_capacity<(Vec<u64>, f64)>(keep)
+        caches = Vec.with_capacity<KvCache>(keep)
         for i in 0..keep {
             beams.push((cands[i].0.clone(), cands[i].1))
-            caches.push(cands[i].2.clone())
+            caches.push(live_caches[cands[i].2].clone())
         }
     }
     for b in beams { finished.push(b.clone()) }
