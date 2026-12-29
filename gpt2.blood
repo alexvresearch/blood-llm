@@ -149,10 +149,10 @@ priv fn write_gpt2_kv(mut cache: Gpt2KvCache, layer: u64, k_new: [f32], v_new: [
     let bh = cache.batch * cache.n_heads
     let hd = cache.head_dim
     let max_seq = cache.max_seq
+    let count = seq * hd
     for row in 0..bh {
         let dst_row = (row * max_seq + old) * hd
-        let src_row = row * seq * hd
-        let count = seq * hd
+        let src_row = row * count
         for i in 0..count {
             cache.k[layer][dst_row + i] = k_new[src_row + i]
             cache.v[layer][dst_row + i] = v_new[src_row + i]
