@@ -66,21 +66,23 @@ pub fn KvCache.crop_prefix(mut c: KvCache, n: u64) fails { torch.Error } {
     if n > len { fail torch.Error.BadArgument { name: "crop" } }
     let keep = len - n
     let bh = c.batch * c.n_kv_heads
+    let hd = c.head_dim
+    let max_seq = c.max_seq
+    let count = keep * hd
+    let shift = n * hd
     for li in 0..c.layers.len() {
         for row in 0..bh {
-            for t in 0..keep {
-                for d in 0..c.head_dim {
-                    let dst = kv_off(c, row, t, d)
-                    let src = kv_off(c, row, t + n, d)
-                    c.layers[li].k[dst] = c.layers[li].k[src]
-                    c.layers[li].v[dst] = c.layers[li].v[src]
-                }
+            let base = row * max_seq * hd
+            for i in 0..count {
+                c.layers[li].k[base + i] = c.layers[li].k[base + shift + i]
+                c.layers[li].v[base + i] = c.layers[li].v[base + shift + i]
             }
         }
         c.layers[li].seq_len = keep
     }
     for b in 0..c.batch {
-        for t in 0..keep { c.pad[b * c.max_seq + t] = c.pad[b * c.max_seq + t + n] }
+        let base = b * max_seq
+        for t in 0..keep { c.pad[base + t] = c.pad[base + t + n] }
     }
     c.dropped += n
 }
@@ -89,14 +91,15 @@ pub fn KvCache.crop_prefix(mut c: KvCache, n: u64) fails { torch.Error } {
 priv fn write_kv(mut cache: KvCache, layer_idx: u64, k_new: [f32], v_new: [f32], seq: u64) {
     let old_len = cache.layers[layer_idx].seq_len
     let bh = cache.batch * cache.n_kv_heads
+    let hd = cache.head_dim
+    let max_seq = cache.max_seq
+    let count = seq * hd
     for row in 0..bh {
-        for t in 0..seq {
-            for d in 0..cache.head_dim {
-                let dst = kv_off(cache, row, old_len + t, d)
-                let src = ((row * seq + t) * cache.head_dim) + d
-                cache.layers[layer_idx].k[dst] = k_new[src]
-                cache.layers[layer_idx].v[dst] = v_new[src]
-            }
+        let dst_row = (row * max_seq + old_len) * hd
+        let src_row = row * count
+        for i in 0..count {
+            cache.layers[layer_idx].k[dst_row + i] = k_new[src_row + i]
+            cache.layers[layer_idx].v[dst_row + i] = v_new[src_row + i]
         }
     }
     cache.layers[layer_idx].seq_len = old_len + seq
@@ -104,15 +107,16 @@ priv fn write_kv(mut cache: KvCache, layer_idx: u64, k_new: [f32], v_new: [f32],
 
 priv fn pack_kv(cache: KvCache, layer_idx: u64, total: u64) -> (Vec<f32>, Vec<f32>) {
     let bh = cache.batch * cache.n_kv_heads
-    let k: Vec<f32> = Vec.with_capacity<f32>(bh * total * cache.head_dim)
-    let v: Vec<f32> = Vec.with_capacity<f32>(bh * total * cache.head_dim)
+    let hd = cache.head_dim
+    let max_seq = cache.max_seq
+    let count = total * hd
+    let k: Vec<f32> = Vec.with_capacity<f32>(bh * count)
+    let v: Vec<f32> = Vec.with_capacity<f32>(bh * count)
     for row in 0..bh {
-        for t in 0..total {
-            for d in 0..cache.head_dim {
-                let src = kv_off(cache, row, t, d)
-                k.push(cache.layers[layer_idx].k[src])
-                v.push(cache.layers[layer_idx].v[src])
-            }
+        let src_row = row * max_seq * hd
+        for i in 0..count {
+            k.push(cache.layers[layer_idx].k[src_row + i])
+            v.push(cache.layers[layer_idx].v[src_row + i])
         }
     }
     (move k, move v)
@@ -164,8 +168,8 @@ pub fn GroupedQueryAttention.forward_cached(
     v = g.transpose(v, 1, 2)?
     q = apply_rope(mut g, rope, q, rope_off)?
     k = apply_rope(mut g, rope, k, rope_off)?
-    let k_new = g.values(k)?.to_vec()
-    let v_new = g.values(v)?.to_vec()
+    let k_new = g.values(k)?
+    let v_new = g.values(v)?
     write_kv(mut cache, layer_idx, k_new, v_new, seq)
     let packed = pack_kv(cache, layer_idx, total_len)
     let k_full = g.tensor(packed.0, [batch, a.n_kv_heads, total_len, hd])?

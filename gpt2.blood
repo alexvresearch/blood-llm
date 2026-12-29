@@ -147,36 +147,38 @@ priv fn gpt2_kv_off(c: Gpt2KvCache, bh: u64, t: u64, d: u64) -> u64 {
 priv fn write_gpt2_kv(mut cache: Gpt2KvCache, layer: u64, k_new: [f32], v_new: [f32], seq: u64) {
     let old = cache.seq_len
     let bh = cache.batch * cache.n_heads
+    let hd = cache.head_dim
+    let max_seq = cache.max_seq
     for row in 0..bh {
-        for t in 0..seq {
-            for d in 0..cache.head_dim {
-                let dst = gpt2_kv_off(cache, row, old + t, d)
-                let src = ((row * seq + t) * cache.head_dim) + d
-                cache.k[layer][dst] = k_new[src]
-                cache.v[layer][dst] = v_new[src]
-            }
+        let dst_row = (row * max_seq + old) * hd
+        let src_row = row * seq * hd
+        let count = seq * hd
+        for i in 0..count {
+            cache.k[layer][dst_row + i] = k_new[src_row + i]
+            cache.v[layer][dst_row + i] = v_new[src_row + i]
         }
     }
 }
 
 priv fn pack_gpt2_kv(cache: Gpt2KvCache, layer: u64, total: u64) -> (Vec<f32>, Vec<f32>) {
     let bh = cache.batch * cache.n_heads
-    let k: Vec<f32> = []
-    let v: Vec<f32> = []
+    let hd = cache.head_dim
+    let max_seq = cache.max_seq
+    let count = total * hd
+    let k: Vec<f32> = Vec.with_capacity<f32>(bh * count)
+    let v: Vec<f32> = Vec.with_capacity<f32>(bh * count)
     for row in 0..bh {
-        for t in 0..total {
-            for d in 0..cache.head_dim {
-                let src = gpt2_kv_off(cache, row, t, d)
-                k.push(cache.k[layer][src])
-                v.push(cache.v[layer][src])
-            }
+        let src_row = row * max_seq * hd
+        for i in 0..count {
+            k.push(cache.k[layer][src_row + i])
+            v.push(cache.v[layer][src_row + i])
         }
     }
     (move k, move v)
 }
 
 priv fn gpt2_cached_mask(mut g: torch.Graph, batch: u64, q_len: u64, old_len: u64, total: u64) -> torch.Tensor fails { torch.Error } {
-    let v: Vec<f32> = []
+    let v: Vec<f32> = Vec.with_capacity<f32>(batch * q_len * total)
     for _ in 0..batch {
         for i in 0..q_len {
             let qpos = old_len + i
@@ -246,7 +248,9 @@ pub fn Gpt2Block.forward_cached(b: Gpt2Block, mut g: torch.Graph, x: torch.Tenso
     let h = g.layer_norm(x, 1, .Some(b.ln1_w), .Some(b.ln1_b), cfg.eps)?
     let qkv = b.c_attn.forward(mut g, h)?
     let parts = split_qkv(mut g, qkv, batch, seq, cfg.n_heads, hd)?
-    write_gpt2_kv(mut cache, layer, g.values(parts.1)?.to_vec(), g.values(parts.2)?.to_vec(), seq)
+    let k_new = g.values(parts.1)?
+    let v_new = g.values(parts.2)?
+    write_gpt2_kv(mut cache, layer, k_new, v_new, seq)
     let packed = pack_gpt2_kv(cache, layer, total)
     let k_full = g.tensor(packed.0, [batch, cfg.n_heads, total, hd])?
     let v_full = g.tensor(packed.1, [batch, cfg.n_heads, total, hd])?
