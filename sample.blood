@@ -168,27 +168,46 @@ pub fn greedy_sample(logits: [f64]) -> u64 {
 }
 
 priv fn probs_with_temp(logits: [f64], temp: f64) -> Vec<f64> {
-    if logits.len() == 0 { return [] }
-    let t = std.f64.max(temp, 1e-6)
-    let scaled: Vec<f64> = [v / t for v in logits]
-    let m = scaled[0]
-    for v in scaled { m = std.f64.max(m, v) }
-    let exps: Vec<f64> = [(v - m).exp() for v in scaled]
+    let n = logits.len()
+    if n == 0 { return [] }
+    let inv_t = 1.0 / std.f64.max(temp, 1e-6)
+    let m = logits[0] * inv_t
+    for i in 1..n {
+        let s = logits[i] * inv_t
+        if s > m { m = s }
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
     let sum: f64 = 0.0
-    for e in exps { sum += e }
-    if sum == 0.0 { return [1.0 / logits.len().to_f64() for _ in 0..logits.len()] }
-    [e / sum for e in exps]
+    for i in 0..n {
+        let e = (logits[i] * inv_t - m).exp()
+        out.push(e)
+        sum += e
+    }
+    if sum == 0.0 {
+        let u = 1.0 / n.to_f64()
+        for i in 0..n { out[i] = u }
+        return move out
+    }
+    let inv_s = 1.0 / sum
+    for i in 0..n { out[i] = out[i] * inv_s }
+    move out
 }
 
-priv fn draw_from(probs: [f64], mut r: std.rand.Rng) -> u64 {
+priv fn draw_scaled(probs: [f64], sum: f64, mut r: std.rand.Rng) -> u64 {
     if probs.len() == 0 { return 0 }
-    let u = r.range_f64(0.0, 1.0)
+    let u = r.range_f64(0.0, 1.0) * sum
     let acc: f64 = 0.0
     for i in 0..probs.len() {
-        acc += probs[i]
+        let p = probs[i]
+        if p == 0.0 { continue }
+        acc += p
         if u <= acc { return i }
     }
     probs.len() - 1
+}
+
+priv fn draw_from(probs: [f64], mut r: std.rand.Rng) -> u64 {
+    draw_scaled(probs, 1.0, mut r)
 }
 
 priv fn softmax_kept(logits: [f64], temp: f64) -> Vec<f64> { probs_with_temp(logits, temp) }
@@ -220,32 +239,29 @@ pub fn sample(logits: [f64], strategy: Sampling, mut r: std.rand.Rng) -> u64 {
             let n = probs.len()
             let ord = [i for i in 0..n]
             std.slice.sort_by(mut ord) { a, b => if probs[b] < probs[a] { .Less } else if probs[b] > probs[a] { .Greater } else { a.cmp(b) } }
-            let masked: Vec<f64> = [0.0 for _ in 0..n]
-            let cum: f64 = 0.0
             let sum: f64 = 0.0
             let thresh = std.f64.min(std.f64.max(p, 0.0), 1.0)
-            for idx in ord {
-                masked[idx] = probs[idx]
-                cum += probs[idx]
-                sum += probs[idx]
-                if cum >= thresh { break }
+            let cut = n
+            for i in 0..n {
+                sum += probs[ord[i]]
+                if sum >= thresh { cut = i + 1; break }
             }
             if sum == 0.0 { return greedy_sample(logits) }
-            let norm: Vec<f64> = [v / sum for v in masked]
-            draw_from(norm, mut r)
+            for i in cut..n { probs[ord[i]] = 0.0 }
+            draw_scaled(probs, sum, mut r)
         }
         .MinP { p, temp } => {
             if temp <= 0.0 { return greedy_sample(logits) }
             let probs = probs_with_temp(logits, temp)
             let peak = probs[0]
-            for v in probs { peak = std.f64.max(peak, v) }
+            for v in probs { if v > peak { peak = v } }
             let thresh = std.f64.max(p, 0.0) * peak
-            let masked: Vec<f64> = [if v >= thresh { v } else { 0.0 } for v in probs]
             let sum: f64 = 0.0
-            for v in masked { sum += v }
+            for i in 0..probs.len() {
+                if probs[i] >= thresh { sum += probs[i] } else { probs[i] = 0.0 }
+            }
             if sum == 0.0 { return greedy_sample(logits) }
-            let norm: Vec<f64> = [v / sum for v in masked]
-            draw_from(norm, mut r)
+            draw_scaled(probs, sum, mut r)
         }
         .Typical { p, temp } => {
             if temp <= 0.0 { return greedy_sample(logits) }
@@ -259,19 +275,16 @@ pub fn sample(logits: [f64], strategy: Sampling, mut r: std.rand.Rng) -> u64 {
                 let db = if probs[b] <= 0.0 { 1e30 } else { (0.0 - probs[b].ln() - entropy).abs() }
                 if da < db { .Less } else if da > db { .Greater } else { a.cmp(b) }
             }
-            let masked: Vec<f64> = [0.0 for _ in 0..n]
-            let cum: f64 = 0.0
             let sum: f64 = 0.0
             let thresh = std.f64.min(std.f64.max(p, 0.0), 1.0)
-            for idx in ord {
-                masked[idx] = probs[idx]
-                cum += probs[idx]
-                sum += probs[idx]
-                if cum >= thresh { break }
+            let cut = n
+            for i in 0..n {
+                sum += probs[ord[i]]
+                if sum >= thresh { cut = i + 1; break }
             }
             if sum == 0.0 { return greedy_sample(logits) }
-            let norm: Vec<f64> = [v / sum for v in masked]
-            draw_from(norm, mut r)
+            for i in cut..n { probs[ord[i]] = 0.0 }
+            draw_scaled(probs, sum, mut r)
         }
         .TopKTopP { k, p, temp } => {
             if temp <= 0.0 { return greedy_sample(logits) }
