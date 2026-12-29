@@ -298,9 +298,30 @@ pub fn sample(logits: [f64], strategy: Sampling, mut r: std.rand.Rng) -> u64 {
             let keep = std.num.clamp(k, 1, n)
             let ord = [i for i in 0..n]
             std.slice.sort_by(mut ord) { a, b => if logits[b] < logits[a] { .Less } else if logits[b] > logits[a] { .Greater } else { a.cmp(b) } }
-            let filtered: Vec<f64> = [-std.f64.INFINITY for _ in 0..n]
-            for i in 0..keep { filtered[ord[i]] = logits[ord[i]] }
-            sample(filtered, .TopP { p, temp }, mut r)
+            let inv_t = 1.0 / std.f64.max(temp, 1e-6)
+            let m = logits[ord[0]] * inv_t
+            let top_probs: Vec<f64> = Vec.with_capacity<f64>(keep)
+            let total: f64 = 0.0
+            for i in 0..keep {
+                let e = (logits[ord[i]] * inv_t - m).exp()
+                top_probs.push(e)
+                total += e
+            }
+            if total == 0.0 { return greedy_sample(logits) }
+            let inv_total = 1.0 / total
+            let sum: f64 = 0.0
+            let thresh = std.f64.min(std.f64.max(p, 0.0), 1.0)
+            let cut = keep
+            for i in 0..keep {
+                let q = top_probs[i] * inv_total
+                top_probs[i] = q
+                sum += q
+                if sum >= thresh { cut = i + 1; break }
+            }
+            if sum == 0.0 { return greedy_sample(logits) }
+            let probs: Vec<f64> = [0.0 for _ in 0..n]
+            for i in 0..cut { probs[ord[i]] = top_probs[i] }
+            draw_scaled(probs, sum, mut r)
         }
     }
 }
@@ -353,7 +374,7 @@ pub fn generate_batch(
         let cur_len = seqs[0].len()
         let start = if cur_len > model.cfg.max_seq { cur_len - model.cfg.max_seq } else { 0 }
         let clen = cur_len - start
-        let flat: Vec<u64> = []
+        let flat: Vec<u64> = Vec.with_capacity<u64>(batch * clen)
         for row in seqs {
             for t in start..cur_len { flat.push(row[t]) }
         }

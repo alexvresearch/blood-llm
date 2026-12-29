@@ -89,15 +89,52 @@ priv fn apply_merge_in_place(mut ids: Vec<u64>, left: u64, right: u64, merged: u
     ids.truncate(w)
 }
 
-priv fn count_inc(mut counts: Map<u64, u64>, key: u64) {
+priv fn count_add(mut counts: Map<u64, u64>, key: u64, weight: u64) {
     let prev = counts.lookup(key) ?? 0
-    counts.insert(key, prev + 1)
+    counts.insert(key, prev + weight)
+}
+
+priv fn count_sub(mut counts: Map<u64, u64>, key: u64, weight: u64) {
+    if counts.lookup(key) is .Some(prev) {
+        counts.insert(key, if prev > weight { prev - weight } else { 0 })
+    }
+}
+
+priv fn count_inc(mut counts: Map<u64, u64>, key: u64) {
+    count_add(mut counts, key, 1)
 }
 
 priv fn count_dec(mut counts: Map<u64, u64>, key: u64) {
-    if counts.lookup(key) is .Some(prev) {
-        if prev > 0 { counts.insert(key, prev - 1) }
+    count_sub(mut counts, key, 1)
+}
+
+priv fn apply_merge_counted(mut ids: Vec<u64>, left: u64, right: u64, merged: u64, best_key: u64, weight: u64, mut counts: Map<u64, u64>) {
+    let n = ids.len()
+    let i: u64 = 0
+    let w: u64 = 0
+    while i < n {
+        if i + 1 < n && ids[i] == left && ids[i + 1] == right {
+            if w > 0 {
+                let prev = ids[w - 1]
+                count_sub(mut counts, pair_key(prev, left), weight)
+                count_add(mut counts, pair_key(prev, merged), weight)
+            }
+            count_sub(mut counts, best_key, weight)
+            if i + 2 < n {
+                let next = ids[i + 2]
+                count_sub(mut counts, pair_key(right, next), weight)
+                count_add(mut counts, pair_key(merged, next), weight)
+            }
+            ids[w] = merged
+            w += 1
+            i += 2
+        } else {
+            if w != i { ids[w] = ids[i] }
+            w += 1
+            i += 1
+        }
     }
+    ids.truncate(w)
 }
 
 priv fn rebuild_vocab(merges: [MergeRule]) -> Vec<Vec<u8>> fails { torch.Error } {
@@ -143,32 +180,7 @@ pub fn BpeTokenizer.train(corpus: str, target_vocab_size: u64) -> BpeTokenizer {
         for b in vocab[right] { bytes.push(b) }
         vocab.push(move bytes)
         merges.push(MergeRule { left, right, merged: new_id })
-        let n = ids.len()
-        let i: u64 = 0
-        let w: u64 = 0
-        while i < n {
-            if i + 1 < n && ids[i] == left && ids[i + 1] == right {
-                if w > 0 {
-                    let prev = ids[w - 1]
-                    count_dec(mut counts, pair_key(prev, left))
-                    count_inc(mut counts, pair_key(prev, new_id))
-                }
-                count_dec(mut counts, best_key)
-                if i + 2 < n {
-                    let next = ids[i + 2]
-                    count_dec(mut counts, pair_key(right, next))
-                    count_inc(mut counts, pair_key(new_id, next))
-                }
-                ids[w] = new_id
-                w += 1
-                i += 2
-            } else {
-                if w != i { ids[w] = ids[i] }
-                w += 1
-                i += 1
-            }
-        }
-        ids.truncate(w)
+        apply_merge_counted(mut ids, left, right, new_id, best_key, 1, mut counts)
     }
     BpeTokenizer { merges: move merges, vocab: move vocab, special: SpecialTokens {}, split_words: false, added: [] }
 }
@@ -210,21 +222,20 @@ pub fn BpeTokenizer.train_words(corpus: str, target_vocab_size: u64) -> BpeToken
         }
     }
     let limit = if target_vocab_size > 256 { target_vocab_size } else { 256 }
-    while vocab.len() < limit {
-        let counts: Map<u64, u64> = Map.new<u64, u64>()
-        for w in 0..words.len() {
-            let ids = words[w]
-            if ids.len() < 2 { continue }
-            for i in 0..ids.len() - 1 {
-                let key = pair_key(ids[i], ids[i + 1])
-                let prev = counts.lookup(key) ?? 0
-                counts.insert(key, prev + freq[w])
-            }
+    let counts: Map<u64, u64> = Map.new<u64, u64>()
+    for w in 0..words.len() {
+        let ids = words[w]
+        if ids.len() < 2 { continue }
+        let fw = freq[w]
+        for i in 0..ids.len() - 1 {
+            count_add(mut counts, pair_key(ids[i], ids[i + 1]), fw)
         }
+    }
+    while vocab.len() < limit {
         let best_key: u64 = 0
         let best_cnt: u64 = 0
         for (k, c) in counts.entries() {
-            if c > best_cnt || (c == best_cnt && k < best_key) {
+            if c > best_cnt || (c == best_cnt && c > 0 && k < best_key) {
                 best_cnt = c
                 best_key = k
             }
@@ -239,7 +250,7 @@ pub fn BpeTokenizer.train_words(corpus: str, target_vocab_size: u64) -> BpeToken
         merges.push(MergeRule { left, right, merged: new_id })
         for w in 0..words.len() {
             if words[w].len() < 2 { continue }
-            apply_merge_in_place(mut words[w], left, right, new_id)
+            apply_merge_counted(mut words[w], left, right, new_id, best_key, freq[w], mut counts)
         }
     }
     BpeTokenizer { merges: move merges, vocab: move vocab, special: SpecialTokens {}, split_words: true, added: [] }
