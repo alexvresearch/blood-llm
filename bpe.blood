@@ -1067,12 +1067,11 @@ pub fn BpeTokenizer.save_json(tok: BpeTokenizer) -> str {
     move out
 }
 
-priv fn gpt2_decode_piece(piece: str) -> Vec<u8> {
-    let dec = gpt2_byte_decoder()
+priv fn gpt2_decode_piece(piece: str, dec: Map<u32, u8>) -> Vec<u8> {
     let out: Vec<u8> = []
     let ok = true
     for cp in piece.chars() {
-        if dec.lookup(cp) is .Some(b) { out.push(b) } else { ok = false }
+        if dec.lookup(cp) is .Some(b) { out.push(b) } else { ok = false; break }
     }
     if ok { return move out }
     std.bytes.of_str(piece)
@@ -1102,6 +1101,7 @@ pub fn BpeTokenizer.load_json(text: str) -> BpeTokenizer fails { torch.Error } {
     if !model.is_object() { fail torch.Error.BadArgument { name: "model" } }
     let .Some(vocab_node) = model.get("vocab") else { fail torch.Error.BadArgument { name: "vocab" } }
     if !vocab_node.is_object() { fail torch.Error.BadArgument { name: "vocab" } }
+    let dec = gpt2_byte_decoder()
     let max_id: u64 = 0
     let fields = vocab_node.fields()
     while fields.next(vocab_node) is .Some(e) {
@@ -1112,7 +1112,7 @@ pub fn BpeTokenizer.load_json(text: str) -> BpeTokenizer fails { torch.Error } {
     let fields2 = vocab_node.fields()
     while fields2.next(vocab_node) is .Some(e) {
         let id = json_u64(e.value)?
-        vocab[id] = gpt2_decode_piece(e.key_str())
+        vocab[id] = gpt2_decode_piece(e.key_str(), dec)
     }
     for id in 0..vocab.len() {
         if vocab[id].len() == 0 && id < 256 { vocab[id] = [id.to_u8()] }
@@ -1140,8 +1140,8 @@ pub fn BpeTokenizer.load_json(text: str) -> BpeTokenizer fails { torch.Error } {
         } else {
             fail torch.Error.BadArgument { name: "merges" }
         }
-        let left_b = gpt2_decode_piece(left_s)
-        let right_b = gpt2_decode_piece(right_s)
+        let left_b = gpt2_decode_piece(left_s, dec)
+        let right_b = gpt2_decode_piece(right_s, dec)
         let left = find_vocab(vocab, left_b)?
         let right = find_vocab(vocab, right_b)?
         let merged_b = left_b.clone()
@@ -1169,7 +1169,7 @@ pub fn BpeTokenizer.load_json(text: str) -> BpeTokenizer fails { torch.Error } {
     }
     if model.get("unk_token") is .Some(u) {
         if u.as_str() is .Some(name) {
-            if find_vocab_opt(vocab, gpt2_decode_piece(name)) is .Some(id) { special.unk = .Some(id) }
+            if find_vocab_opt(vocab, gpt2_decode_piece(name, dec)) is .Some(id) { special.unk = .Some(id) }
             else if find_vocab_opt(vocab, std.bytes.of_str(name)) is .Some(id) { special.unk = .Some(id) }
         }
     }
