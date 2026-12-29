@@ -126,11 +126,12 @@ priv fn pack_kv(cache: KvCache, layer_idx: u64, total: u64) -> (Vec<f32>, Vec<f3
 priv fn causal_mask_cached(mut g: torch.Graph, cache: KvCache, q_len: u64, old_len: u64, total_len: u64) -> torch.Tensor fails { torch.Error } {
     let v: Vec<f32> = Vec.with_capacity<f32>(cache.batch * q_len * total_len)
     for b in 0..cache.batch {
+        let pad_base = b * cache.max_seq
         for i in 0..q_len {
             let qpos = old_len + i
             let visible: u64 = 0
             for j in 0..total_len {
-                let keep = j <= qpos && cache.pad[b * cache.max_seq + j] != 0
+                let keep = j <= qpos && cache.pad[pad_base + j] != 0
                 if keep { visible += 1 }
                 v.push(if keep { 0.0f32 } else { -std.f32.INFINITY })
             }
