@@ -26,7 +26,7 @@ priv fn kv_off(c: KvCache, bh: u64, t: u64, d: u64) -> u64 {
 
 pub fn KvCache.new(cfg: LlmConfig, batch: u64 = 1, window: u64 = 0) -> KvCache {
     let n = batch * cfg.n_kv_heads * cfg.max_seq * (cfg.d_model / cfg.n_heads)
-    let layers: Vec<LayerKvCache> = []
+    let layers: Vec<LayerKvCache> = Vec.with_capacity<LayerKvCache>(cfg.n_layers)
     for _ in 0..cfg.n_layers {
         layers.push(LayerKvCache { k: Vec.filled(n, 0.0f32), v: Vec.filled(n, 0.0f32), seq_len: 0 })
     }
@@ -68,14 +68,16 @@ pub fn KvCache.crop_prefix(mut c: KvCache, n: u64) fails { torch.Error } {
     let bh = c.batch * c.n_kv_heads
     let hd = c.head_dim
     let max_seq = c.max_seq
+    let stride = max_seq * hd
     let count = keep * hd
     let shift = n * hd
     for li in 0..c.layers.len() {
         for row in 0..bh {
-            let base = row * max_seq * hd
+            let base = row * stride
+            let src_base = base + shift
             for i in 0..count {
-                c.layers[li].k[base + i] = c.layers[li].k[base + shift + i]
-                c.layers[li].v[base + i] = c.layers[li].v[base + shift + i]
+                c.layers[li].k[base + i] = c.layers[li].k[src_base + i]
+                c.layers[li].v[base + i] = c.layers[li].v[src_base + i]
             }
         }
         c.layers[li].seq_len = keep
@@ -108,12 +110,12 @@ priv fn write_kv(mut cache: KvCache, layer_idx: u64, k_new: [f32], v_new: [f32],
 priv fn pack_kv(cache: KvCache, layer_idx: u64, total: u64) -> (Vec<f32>, Vec<f32>) {
     let bh = cache.batch * cache.n_kv_heads
     let hd = cache.head_dim
-    let max_seq = cache.max_seq
+    let stride = cache.max_seq * hd
     let count = total * hd
     let k: Vec<f32> = Vec.with_capacity<f32>(bh * count)
     let v: Vec<f32> = Vec.with_capacity<f32>(bh * count)
     for row in 0..bh {
-        let src_row = row * max_seq * hd
+        let src_row = row * stride
         for i in 0..count {
             k.push(cache.layers[layer_idx].k[src_row + i])
             v.push(cache.layers[layer_idx].v[src_row + i])
