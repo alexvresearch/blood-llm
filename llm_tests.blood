@@ -840,6 +840,7 @@ test "GPT-2 pad masks, config files, sharded directory load and tokenizer direct
                 n2.push(tensors[i].name.clone()); s2.push(tensors[i].shape.clone()); t2.push(tensors[i].data.clone())
             }
         }
+        make_dir("/tmp/gpt2-dir")
         std.sys.Fs.write("/tmp/gpt2-dir/model-a.safetensors", pack_safetensors(n1, s1, t1)?)?
         std.sys.Fs.write("/tmp/gpt2-dir/model-b.safetensors", pack_safetensors(n2, s2, t2)?)?
         let index = "{\"weight_map\":{"
@@ -858,6 +859,7 @@ test "GPT-2 pad masks, config files, sharded directory load and tokenizer direct
         for i in 0..open.len() { assert (open[i] - shard_logits[i]).abs() < 1e-5f32 }
 
         let tok = BpeTokenizer.from_merges([])?.with_special()
+        make_dir("/tmp/tok-dir")
         std.sys.Fs.write("/tmp/tok-dir/tokenizer.json", std.bytes.of_str(tok.save_json()))?
         std.sys.Fs.write("/tmp/tok-dir/tokenizer_config.json", std.bytes.of_str("{\"bos_token\":\"<bos>\",\"eos_token\":\"<eos>\",\"add_bos_token\":true}"))?
         let from_dir = BpeTokenizer.load_dir("/tmp/tok-dir")?
@@ -982,6 +984,7 @@ test "GPT-2 dropout, suppress tokens, batched generate and padded training" {
         assert llama_ppl > 1.0
 
         let tok = BpeTokenizer.from_merges([])?.with_special()
+        make_dir("/tmp/tok-dir2")
         std.sys.Fs.write("/tmp/tok-dir2/tokenizer.json", std.bytes.of_str(tok.save_json()))?
         std.sys.Fs.write("/tmp/tok-dir2/tokenizer_config.json", std.bytes.of_str("{\"eos_token\":\"<eos>\",\"model_max_length\":4}"))?
         std.sys.Fs.write("/tmp/tok-dir2/generation_config.json", std.bytes.of_str("{\"eos_token_id\":257}"))?
@@ -1051,3 +1054,6 @@ test "Llama dropout, uppercase NFC, GPT-2 beams, keep-best training and stop str
         assert words.decode(stopped_gen[prompt_ids.len()..stopped_gen.len()]) == "aa"
     }
 }
+
+/// Makes a folder for test files; one that is already there is fine.
+priv fn make_dir(path: str) needs { std.sys.Fs } { try { std.sys.Fs.create_dir(path)? } catch { _ => {} } }
