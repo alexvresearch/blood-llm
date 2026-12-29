@@ -47,8 +47,8 @@ pub struct TrainConfig {
 }
 
 pub fn pack_window_batch(windows: [(Vec<u64>, Vec<u64>)], at: u64, batch: u64, seq: u64) -> (Vec<u64>, Vec<u64>) {
-    let src: Vec<u64> = []
-    let tgt: Vec<u64> = []
+    let src: Vec<u64> = Vec.with_capacity<u64>(batch * seq)
+    let tgt: Vec<u64> = Vec.with_capacity<u64>(batch * seq)
     for b in 0..batch {
         let pair = windows[(at + b) % windows.len()]
         for i in 0..seq {
@@ -70,7 +70,7 @@ pub fn train_steps(
     let batch = if cfg.batch == 0 { 1 } else { cfg.batch }
     let accum = if cfg.accum == 0 { 1 } else { cfg.accum }
     let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(cfg.lr), .Some(cfg.weight_decay))?
-    let losses: Vec<f64> = []
+    let losses: Vec<f64> = Vec.with_capacity<f64>(cfg.steps)
     let saved_train = g.training
     g.training = true
     for step in 0..cfg.steps {
@@ -105,7 +105,7 @@ pub fn eval_loss(
     g.training = false
     let sum: f64 = 0.0
     for pair in windows {
-        sum += g.item(model.loss(mut g, pair.0.clone(), pair.1.clone(), 1, seq)?)?
+        sum += g.item(model.loss(mut g, pair.0, pair.1, 1, seq)?)?
         g.clear()
     }
     g.grad_enabled = saved
