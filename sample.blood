@@ -229,9 +229,11 @@ pub fn sample(logits: [f64], strategy: Sampling, mut r: std.rand.Rng) -> u64 {
             let keep = std.num.clamp(k, 1, n)
             let ord = [i for i in 0..n]
             std.slice.sort_by(mut ord) { a, b => if logits[b] < logits[a] { .Less } else if logits[b] > logits[a] { .Greater } else { a.cmp(b) } }
-            let filtered: Vec<f64> = [-std.f64.INFINITY for _ in 0..n]
-            for i in 0..keep { filtered[ord[i]] = logits[ord[i]] }
-            draw_from(softmax_kept(filtered, temp), mut r)
+            let kept: Vec<u64> = [ord[i] for i in 0..keep]
+            kept.sort()
+            let top_logits: Vec<f64> = [logits[idx] for idx in kept]
+            let pos = draw_from(probs_with_temp(top_logits, temp), mut r)
+            kept[pos]
         }
         .TopP { p, temp } => {
             if temp <= 0.0 { return greedy_sample(logits) }
