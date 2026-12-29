@@ -271,10 +271,14 @@ pub fn sample(logits: [f64], strategy: Sampling, mut r: std.rand.Rng) -> u64 {
             let n = probs.len()
             let entropy: f64 = 0.0
             for v in probs { if v > 0.0 { entropy -= v * v.ln() } }
+            let dists: Vec<f64> = Vec.with_capacity<f64>(n)
+            for v in probs {
+                dists.push(if v <= 0.0 { 1e30 } else { (0.0 - v.ln() - entropy).abs() })
+            }
             let ord = [i for i in 0..n]
             std.slice.sort_by(mut ord) { a, b =>
-                let da = if probs[a] <= 0.0 { 1e30 } else { (0.0 - probs[a].ln() - entropy).abs() }
-                let db = if probs[b] <= 0.0 { 1e30 } else { (0.0 - probs[b].ln() - entropy).abs() }
+                let da = dists[a]
+                let db = dists[b]
                 if da < db { .Less } else if da > db { .Greater } else { a.cmp(b) }
             }
             let sum: f64 = 0.0
