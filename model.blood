@@ -66,10 +66,11 @@ pub fn causal_pad_mask(mut g: torch.Graph, batch: u64, seq: u64, mask: [u64]) ->
     if mask.len() != batch * seq { fail torch.Error.BadArgument { name: "mask" } }
     let v: Vec<f32> = Vec.with_capacity<f32>(batch * seq * seq)
     for b in 0..batch {
+        let mask_base = b * seq
         for i in 0..seq {
             let visible: u64 = 0
             for j in 0..seq {
-                let keep = j <= i && mask[b * seq + j] != 0
+                let keep = j <= i && mask[mask_base + j] != 0
                 if keep { visible += 1 }
                 v.push(if keep { 0.0f32 } else { -std.f32.INFINITY })
             }
