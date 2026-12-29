@@ -246,15 +246,17 @@ pub fn unpack_safetensors(file: [u8]) -> Vec<NamedTensor> fails { torch.Error } 
 priv fn transpose2(data: [f32], rows: u64, cols: u64) -> Vec<f32> {
     let out: Vec<f32> = [0.0f32 for _ in 0..rows * cols]
     for r in 0..rows {
-        for c in 0..cols { out[c * rows + r] = data[r * cols + c] }
+        let row = r * cols
+        for c in 0..cols { out[c * rows + r] = data[row + c] }
     }
     move out
 }
 
 priv fn slice_rows(data: [f32], cols: u64, start: u64, count: u64) -> Vec<f32> {
-    let out: Vec<f32> = []
+    let out: Vec<f32> = Vec.with_capacity<f32>(count * cols)
     for r in start..start + count {
-        for c in 0..cols { out.push(data[r * cols + c]) }
+        let row = r * cols
+        for c in 0..cols { out.push(data[row + c]) }
     }
     move out
 }
@@ -345,13 +347,13 @@ pub fn unpack_sharded(index_json: str, shards: [(str, Vec<u8>)]) -> Vec<NamedTen
     let refs = parse_shard_index(index_json)?
     let loaded: Vec<NamedTensor> = []
     for shard in shards {
-        for t in unpack_safetensors(shard.1.clone())? { loaded.push(t.clone()) }
+        for t in unpack_safetensors(shard.1)? { loaded.push(t.clone()) }
     }
-    let out: Vec<NamedTensor> = []
+    let out: Vec<NamedTensor> = Vec.with_capacity<NamedTensor>(refs.len())
     for r in refs {
         let found = false
         for t in loaded {
-            if t.name == r.tensor { out.push(t.clone()); found = true }
+            if t.name == r.tensor { out.push(t.clone()); found = true; break }
         }
         if !found { fail torch.Error.BadFile { reason: "missing tensor ${r.tensor}" } }
     }
@@ -361,11 +363,12 @@ pub fn unpack_sharded(index_json: str, shards: [(str, Vec<u8>)]) -> Vec<NamedTen
 /// Assigns tensors onto the graph. `hf_names` remaps Hugging Face names first.
 pub fn load_named_tensors(mut g: torch.Graph, tensors: [NamedTensor], hf_names: bool = false, strict: bool = true) -> u64 fails { torch.Error } {
     let expanded = if hf_names { expand_hf_tensors(tensors)? } else { tensors.to_vec() }
+    let expected = g.names().len()
     let loaded: u64 = 0
     for t in expanded {
         let local = if hf_names { hf_to_local_name(t.name) } else { t.name.clone() }
         let found = false
-        for name in g.names() { if name == local { found = true } }
+        for name in g.names() { if name == local { found = true; break } }
         if !found {
             if strict { fail torch.Error.BadFile { reason: "no parameter named $local" } }
             continue
@@ -376,7 +379,7 @@ pub fn load_named_tensors(mut g: torch.Graph, tensors: [NamedTensor], hf_names: 
         g.assign(param, t.data)?
         loaded += 1
     }
-    if strict && loaded != g.names().len() { fail torch.Error.BadFile { reason: "parameters are missing" } }
+    if strict && loaded != expected { fail torch.Error.BadFile { reason: "parameters are missing" } }
     loaded
 }
 
@@ -385,10 +388,12 @@ pub fn save_checkpoint_bytes(g: torch.Graph) -> Vec<u8> { g.state_dict() }
 
 /// Hugging Face-named checkpoint bytes for the current graph.
 pub fn save_hf_checkpoint_bytes(g: torch.Graph) -> Vec<u8> fails { torch.Error } {
-    let names: Vec<str> = []
-    let shapes: Vec<Vec<u64>> = []
-    let tensors: Vec<Vec<f32>> = []
-    for name in g.names() {
+    let gnames = g.names()
+    let n = gnames.len()
+    let names: Vec<str> = Vec.with_capacity<str>(n)
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let tensors: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n)
+    for name in gnames {
         let t = g.named(name)?
         names.push(local_to_hf_name(name))
         shapes.push(g.shape(t)?.to_vec())
@@ -436,7 +441,7 @@ pub fn load_sharded_checkpoint(mut g: torch.Graph, dir: str, hf_names: bool = tr
     let shards: Vec<(str, Vec<u8>)> = []
     for r in refs {
         let seen = false
-        for s in shards { if s.0 == r.file { seen = true } }
+        for s in shards { if s.0 == r.file { seen = true; break } }
         if !seen { shards.push((r.file.clone(), std.sys.Fs.read(join_dir(dir, r.file))?)) }
     }
     load_sharded_bytes(mut g, index, shards, hf_names, strict)?
