@@ -33,13 +33,16 @@ pub fn RopeTable.new(
         base * ntk_alpha.pow(head_dim.to_f64() / (head_dim.to_f64() - 2.0))
     }
     let half = head_dim / 2
+    let freqs: Vec<f64> = Vec.with_capacity<f64>(half)
+    for i in 0..half {
+        freqs.push(1.0 / used_base.pow((2 * i).to_f64() / head_dim.to_f64()))
+    }
     let cos: Vec<f64> = Vec.with_capacity<f64>(max_seq * half)
     let sin: Vec<f64> = Vec.with_capacity<f64>(max_seq * half)
     for pos in 0..max_seq {
         let t = pos.to_f64() / scale
         for i in 0..half {
-            let freq = 1.0 / used_base.pow((2 * i).to_f64() / head_dim.to_f64())
-            let angle = t * freq
+            let angle = t * freqs[i]
             cos.push(angle.cos())
             sin.push(angle.sin())
         }
@@ -75,6 +78,47 @@ pub fn apply_rope_values(
     let half = d / 2
     if data.len() != batch_heads * seq_len * d { fail torch.Error.Shape { left: [data.len()], right: [batch_heads * seq_len * d] } }
     let out = data.to_vec()
+    if pos_offset + seq_len <= table.max_seq {
+        match table.layout {
+            .Interleaved => {
+                for bh in 0..batch_heads {
+                    let bh_base = bh * seq_len * d
+                    for s in 0..seq_len {
+                        let base = bh_base + s * d
+                        let tbase = (pos_offset + s) * half
+                        for i in 0..half {
+                            let c = table.cos[tbase + i]
+                            let sn = table.sin[tbase + i]
+                            let idx = base + 2 * i
+                            let x0 = out[idx].to_f64()
+                            let x1 = out[idx + 1].to_f64()
+                            out[idx] = (x0 * c - x1 * sn).to_f32()
+                            out[idx + 1] = (x0 * sn + x1 * c).to_f32()
+                        }
+                    }
+                }
+            }
+            .Half => {
+                for bh in 0..batch_heads {
+                    let bh_base = bh * seq_len * d
+                    for s in 0..seq_len {
+                        let base = bh_base + s * d
+                        let tbase = (pos_offset + s) * half
+                        for i in 0..half {
+                            let c = table.cos[tbase + i]
+                            let sn = table.sin[tbase + i]
+                            let idx = base + i
+                            let x0 = out[idx].to_f64()
+                            let x1 = out[idx + half].to_f64()
+                            out[idx] = (x0 * c - x1 * sn).to_f32()
+                            out[idx + half] = (x0 * sn + x1 * c).to_f32()
+                        }
+                    }
+                }
+            }
+        }
+        return move out
+    }
     for bh in 0..batch_heads {
         for s in 0..seq_len {
             let base = (bh * seq_len + s) * d
