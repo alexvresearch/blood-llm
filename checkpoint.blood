@@ -138,12 +138,16 @@ pub fn pack_safetensors(names: [str], shapes: [Vec<u64>], tensors: [Vec<f32>]) -
         let size = tensors[i].len() * 4
         let end = offset + size
         let dims = ""
-        for k in 0..shapes[i].len() { dims = if k == 0 { "${shapes[i][k]}" } else { "$dims,${shapes[i][k]}" } }
-        head = "$head${if i == 0 { "" } else { "," }}${quoted(names[i])}:{\"dtype\":\"F32\",\"shape\":[$dims],\"data_offsets\":[$offset,$end]}"
+        for k in 0..shapes[i].len() {
+            if k > 0 { dims.push(",") }
+            dims.push("${shapes[i][k]}")
+        }
+        if i > 0 { head.push(",") }
+        head.push("${quoted(names[i])}:{\"dtype\":\"F32\",\"shape\":[$dims],\"data_offsets\":[$offset,$end]}")
         offset = end
     }
-    head = "$head}"
-    while head.len() % 8 != 0 { head = "$head " }
+    head.push("}")
+    while head.len() % 8 != 0 { head.push(" ") }
     let out: Vec<u8> = Vec.with_capacity<u8>(8 + head.len() + offset)
     for k in 0u64..8 { out.push(((head.len() >> (8 * k)) & 255).to_u8()) }
     for b in std.bytes.of_str(head) { out.push(b) }
