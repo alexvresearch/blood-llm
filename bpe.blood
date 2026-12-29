@@ -301,17 +301,16 @@ pub fn BpeTokenizer.with_special(tok: BpeTokenizer, bos: bool = true, eos: bool 
 }
 
 priv fn ascii_lower(text: str) -> str {
-    let out = ""
-    for b in std.bytes.of_str(text) {
-        let c = if b >= 65 && b <= 90 { b + 32 } else { b }
-        let one: Vec<u8> = [c]
-        out.push(std.text.from_utf8_lossy(one.view_of()))
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes {
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
     }
-    move out
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn utf8_cps(bytes: [u8]) -> Vec<u32> {
-    let out: Vec<u32> = []
+    let out: Vec<u32> = Vec.with_capacity<u32>(bytes.len())
     let i: u64 = 0
     while i < bytes.len() {
         let b = bytes[i]
